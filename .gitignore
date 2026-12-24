@@ -1,0 +1,12 @@
+# Object files and shared objects
+*.o
+*.so
+
+# EFI binaries and related build output
+*.efi
+*.efi.debug
+
+# Local editor / OS clutter
+*~
+.DS_Store
+Thumbs.db

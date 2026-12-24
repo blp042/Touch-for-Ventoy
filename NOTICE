@@ -1,0 +1,37 @@
+Touch for Ventoy
+================
+
+This project is a companion to Ventoy. It is not part of Ventoy and does not
+bundle Ventoy. Ventoy is licensed under the GNU General Public License v3.0.
+
+The picker's own C sources (`src/vtoy_picker.c`, `src/json.c`, `src/exfat.c`,
+`src/util.c`, `src/picker.h`) are original work for this project and are
+released under the MIT License in `LICENSE`.
+
+Third-party pieces
+------------------
+
+Terminus Font
+  File: `src/font8x16.h`
+  The 8x16 bitmap table was generated from Terminus Font (Terminus Bold).
+  Terminus Font (c) Dimitar Zhekov
+  Upstream copyright: Dimitar Toshkov Zhekov, with Reserved Font Name "Terminus Font"
+  License: SIL Open Font License 1.1 (`licenses/OFL-1.1.txt`)
+  The header is a rasterized subset (ASCII 0x20-0x7E) of that font.
+
+gnu-efi
+  The picker is compiled and linked against gnu-efi. gnu-efi is not bundled
+  in this repository; install the distribution package to build.
+  License: BSD-style licenses (see the gnu-efi package copyright file).
+
+EfiFs exFAT driver (optional at runtime, not included here)
+  `docs/README-exfat.txt` describes `exfat_x64.efi` from EfiFs
+  (https://github.com/pbatard/efifs), used only so the picker can *read* an
+  exFAT Ventoy data partition. That driver is GPLv3, a separate program, and
+  is loaded at runtime. This tree does not ship the driver binary.
+  `src/exfat.c` is original code that rewrites `ventoy.json` in place because
+  the EfiFs driver is read-only. It is not copied from EfiFs or GRUB.
+
+rEFInd (optional at install time, not included here)
+  `scripts/install.ps1` expects an install bundle that can include rEFInd.
+  rEFInd is a separate boot manager and is not part of this source tree.
