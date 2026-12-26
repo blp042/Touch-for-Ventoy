@@ -32,6 +32,5 @@ EfiFs exFAT driver (optional at runtime, not included here)
   `src/exfat.c` is original code that rewrites `ventoy.json` in place because
   the EfiFs driver is read-only. It is not copied from EfiFs or GRUB.
 
-rEFInd (optional at install time, not included here)
-  `scripts/install.ps1` expects an install bundle that can include rEFInd.
-  rEFInd is a separate boot manager and is not part of this source tree.
+The Windows install and update scripts copy only `vtoy_picker.efi`. They do
+not install a separate boot manager.

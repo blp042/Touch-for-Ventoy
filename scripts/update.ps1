@@ -1,74 +1,158 @@
-# update.ps1 (v3d) - replace only S:\EFI\tools\vtoy_picker.efi on the ESP.
-# Run from an ELEVATED PowerShell. Needs update_bundle.zip next to this script.
-# No bcdedit changes, no reboot. Does not touch \EFI\refind, refind.conf, ventoy.json,
-# ventoy_grub.cfg or firmware settings.
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1 -WhatIfOnly    (checks only)
-#   powershell -ExecutionPolicy Bypass -File .\update.ps1
-param([switch]$WhatIfOnly)
+# update.ps1 - replace \EFI\tools\vtoy_picker.efi on the EFI system partition.
+# Run from an elevated PowerShell. No BCD changes, no reboot.
+#
+#   powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -WhatIf
+#   powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1
+#   powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -EfiPath C:\build\vtoy_picker.efi
+#
+# The new picker is taken from -EfiPath, or from vtoy_picker.efi next to this script.
+
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [string]$EfiPath,
+    [Alias('WhatIfOnly')]
+    [switch]$DryRun
+)
+
 $ErrorActionPreference = 'Stop'
-Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern uint QueryDosDevice(string d, System.Text.StringBuilder t, int m);'
-function DevOf($n) { $sb = New-Object System.Text.StringBuilder 1024; [void][W.K]::QueryDosDevice($n, $sb, 1024); $sb.ToString() }
-$script:mountedByUs = $false
-function UnmountIfOurs { if ($script:mountedByUs) { mountvol S: /D; 'S: unmounted (it was mounted by this script): ' + (-not (Test-Path 'S:\')); $script:mountedByUs = $false } }
-function Fail($m) { Write-Host "STOP: $m" -ForegroundColor Red; UnmountIfOurs; exit 1 }
+$script:EspLetter = $null
+$script:MountedByUs = $false
 
-$p = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Fail 'not elevated - start PowerShell with "Run as administrator"' }
-$bundle = Join-Path $PSScriptRoot 'update_bundle.zip'
-if (-not (Test-Path $bundle)) { Fail "update_bundle.zip not found next to this script ($PSScriptRoot)" }
+function Write-Stop([string]$Message) {
+    Write-Host "STOP: $Message" -ForegroundColor Red
+    exit 1
+}
 
-# ---- {bootmgr} device: accept \Device\HarddiskVolumeN or a drive letter such as S:
+function Test-IsDryRun {
+    return [bool]($DryRun -or $WhatIfPreference)
+}
+
+function Get-NtDevice([string]$Letter) {
+    $name = $Letter.TrimEnd('\')
+    if ($name -notmatch ':$') { $name = $name + ':' }
+    $sb = New-Object System.Text.StringBuilder 1024
+    $n = [TouchVentoy.Native]::QueryDosDevice($name, $sb, $sb.Capacity)
+    if ($n -eq 0) { return $null }
+    return $sb.ToString()
+}
+
+function Get-FreeDriveLetter {
+    $used = @{}
+    foreach ($d in Get-PSDrive -PSProvider FileSystem) {
+        $used[$d.Name.ToUpperInvariant()] = $true
+    }
+    foreach ($code in 90..68) {
+        $letter = [string][char]$code
+        if (-not $used.ContainsKey($letter) -and -not (Test-Path -LiteralPath ($letter + ':\'))) {
+            return $letter
+        }
+    }
+    Write-Stop 'no free drive letter is available to mount the EFI system partition'
+}
+
+function Dismount-EspIfOurs {
+    if ($script:MountedByUs -and $script:EspLetter) {
+        mountvol ($script:EspLetter + ':') /D | Out-Null
+        $still = Test-Path -LiteralPath ($script:EspLetter + ':\')
+        Write-Host ("ESP {0}: unmounted: {1}" -f $script:EspLetter, (-not $still))
+        $script:MountedByUs = $false
+    }
+}
+
+$principal = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Stop 'not elevated - start PowerShell with Run as administrator'
+}
+
+Add-Type -Namespace TouchVentoy -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+public static extern uint QueryDosDevice(string lpDeviceName, System.Text.StringBuilder lpTargetPath, int ucchMax);
+'@
+
+if (-not $EfiPath) {
+    $EfiPath = Join-Path $PSScriptRoot 'vtoy_picker.efi'
+}
+if (-not (Test-Path -LiteralPath $EfiPath)) {
+    Write-Stop "vtoy_picker.efi not found at '$EfiPath'. Put it next to this script or pass -EfiPath"
+}
+$EfiPath = (Resolve-Path -LiteralPath $EfiPath).Path
+$srcHash = (Get-FileHash -LiteralPath $EfiPath -Algorithm SHA256).Hash
+Write-Host "New picker: $EfiPath"
+Write-Host "SHA256: $srcHash"
+
 $bm = (bcdedit /enum '{bootmgr}' /v) -join [Environment]::NewLine
-$bm
-$m = [regex]::Match($bm, '(?m)^device\s+partition=(\\Device\\HarddiskVolume\d+|[A-Za-z]:)')
-if (-not $m.Success) { Fail 'cannot read {bootmgr} device' }
-$bmDev = $m.Groups[1].Value
-if ($bmDev -match '^[A-Za-z]:$') { $bmDev = DevOf $bmDev.ToUpper() }
-if ($bmDev -notmatch '^\\Device\\HarddiskVolume\d+$') { Fail "cannot resolve {bootmgr} device ($bmDev)" }
-$pm = [regex]::Match($bm, '(?m)^path\s+(\S+)'); $bmPath = $pm.Groups[1].Value; "bootmgr path: $bmPath"
-if ($bmPath -notmatch '(?i)^\\EFI\\tools\\vtoy_picker\.efi$') { "NOTE: {bootmgr} does not point at \EFI\tools\vtoy_picker.efi (only the picker file is updated either way)" }
+$devMatch = [regex]::Match($bm, '(?m)^device\s+partition=(\\Device\\HarddiskVolume\d+|[A-Za-z]:)')
+if (-not $devMatch.Success) { Write-Stop 'cannot read {bootmgr} device' }
+$bmDev = $devMatch.Groups[1].Value
+if ($bmDev -match '^[A-Za-z]:$') { $bmDev = Get-NtDevice $bmDev }
+if ($bmDev -notmatch '^\\Device\\HarddiskVolume\d+$') { Write-Stop "cannot resolve {bootmgr} device ($bmDev)" }
+$pathMatch = [regex]::Match($bm, '(?m)^path\s+(\S+)')
+if ($pathMatch.Success) { Write-Host ("{bootmgr} path: {0}" -f $pathMatch.Groups[1].Value) }
 
-# ---- mount S: only if not already mounted
-if (Test-Path 'S:\') { 'S: already mounted by ' + (DevOf 'S:') + ' - leaving it as is' }
-else { mountvol S: /S; if (-not (Test-Path 'S:\')) { Fail 'mountvol S: /S failed' }; $script:mountedByUs = $true; 'S: mounted by this script' }
-$sDev = DevOf 'S:'; "S: = $sDev ; {bootmgr} = $bmDev"
-if ($sDev -ne $bmDev) { Fail 'S: is not the ESP that {bootmgr} uses' }
-if (-not (Test-Path 'S:\EFI\tools')) { Fail 'missing on ESP: S:\EFI\tools' }
+$dry = Test-IsDryRun
 
-# ---- unpack bundle
-$tmp = Join-Path $env:TEMP 'vtoy_update_bundle'; Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
-Expand-Archive $bundle $tmp
-$newPicker = Join-Path $tmp 'EFI\tools\vtoy_picker.efi'
-if (-not (Test-Path $newPicker)) { Fail "bundle incomplete: $newPicker" }
+try {
+    $script:EspLetter = Get-FreeDriveLetter
+    $espRoot = $script:EspLetter + ':\'
+    Write-Host ("Mounting EFI system partition as {0}:" -f $script:EspLetter)
+    mountvol ($script:EspLetter + ':') /S
+    $script:MountedByUs = $true
+    if (-not (Test-Path -LiteralPath $espRoot)) { Write-Stop 'mountvol /S failed' }
 
-$dst = 'S:\EFI\tools\vtoy_picker.efi'
-$haveOld = Test-Path $dst
-'=== current picker on ESP ==='
-if ($haveOld) { Get-FileHash $dst | Format-Table -AutoSize Hash, Path | Out-String -Width 220 } else { '(none: vtoy_picker.efi is not on the ESP yet)' }
-'=== new picker (bundle) ==='
-Get-FileHash $newPicker | Format-Table -AutoSize Hash, Path | Out-String -Width 220
-if ($WhatIfOnly) { 'WhatIfOnly: checks passed, nothing changed.'; UnmountIfOurs; exit 0 }
+    $espDev = Get-NtDevice ($script:EspLetter + ':')
+    Write-Host ("ESP device: {0} ; {bootmgr}: {1}" -f $espDev, $bmDev)
+    if ($espDev -ne $bmDev) { Write-Stop 'mounted ESP is not the partition used by {bootmgr}' }
 
-# ---- backup the old picker
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$bk = "C:\BootBackup\picker_update_$stamp"
-New-Item -ItemType Directory -Force $bk | Out-Null
-if ($haveOld) {
-  Copy-Item $dst "$bk\vtoy_picker.efi"
-  if (-not (Test-Path "$bk\vtoy_picker.efi")) { Fail "backup failed: $bk\vtoy_picker.efi" }
-  if ((Get-FileHash $dst).Hash -ne (Get-FileHash "$bk\vtoy_picker.efi").Hash) { Fail "backup hash mismatch: $bk\vtoy_picker.efi" }
-  "backup saved in $bk"
-  Get-FileHash "$bk\vtoy_picker.efi" | Format-Table -AutoSize Hash, Path | Out-String -Width 220
-} else { "no old picker to back up; backup folder $bk left empty" }
+    $tools = Join-Path $espRoot 'EFI\tools'
+    $dest = Join-Path $tools 'vtoy_picker.efi'
+    $haveOld = Test-Path -LiteralPath $dest
+    Write-Host '=== current picker on ESP ==='
+    if ($haveOld) {
+        Get-FileHash -LiteralPath $dest -Algorithm SHA256 | Format-Table -AutoSize Hash, Path | Out-String -Width 220 | Write-Host
+    } else {
+        Write-Host '(none: vtoy_picker.efi is not on the ESP yet)'
+    }
+    Write-Host '=== new picker ==='
+    Get-FileHash -LiteralPath $EfiPath -Algorithm SHA256 | Format-Table -AutoSize Hash, Path | Out-String -Width 220 | Write-Host
 
-# ---- replace only the picker
-Copy-Item $newPicker $dst -Force
-$ok = (Get-FileHash $newPicker).Hash -eq (Get-FileHash $dst).Hash
-'=== picker on ESP after update ==='
-Get-FileHash $dst | Format-Table -AutoSize Hash, Path | Out-String -Width 220
-if (-not $ok) { Fail "hash mismatch after copy - restore from $bk" }
-'hash matches.'
-UnmountIfOurs
-if ((Test-Path 'S:\')) { 'S: left mounted (it was already mounted before this script ran)' }
-if ($haveOld) { "DONE - no bcdedit changes, not rebooting. Undo: copy $bk\vtoy_picker.efi back to S:\EFI\tools\." }
-else { 'DONE - no bcdedit changes, not rebooting.' }
+    if ($dry) {
+        Write-Host 'Dry run: nothing will be copied.'
+        Write-Host "Would copy $EfiPath to $($script:EspLetter):\EFI\tools\vtoy_picker.efi"
+        return
+    }
+
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $backupDir = Join-Path $env:ProgramData ("TouchForVentoy\picker_update-$stamp")
+    New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+    if ($haveOld) {
+        Copy-Item -LiteralPath $dest -Destination (Join-Path $backupDir 'vtoy_picker.efi') -Force
+        $bakHash = (Get-FileHash -LiteralPath (Join-Path $backupDir 'vtoy_picker.efi') -Algorithm SHA256).Hash
+        $oldHash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
+        if ($bakHash -ne $oldHash) { Write-Stop "backup hash mismatch: $backupDir\vtoy_picker.efi" }
+        Write-Host "Backup saved in $backupDir"
+    } else {
+        Write-Host "No old picker to back up; backup folder $backupDir left without a picker file"
+    }
+
+    New-Item -ItemType Directory -Force -Path $tools | Out-Null
+    Copy-Item -LiteralPath $EfiPath -Destination $dest -Force
+    $dstHash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
+    Write-Host '=== picker on ESP after update ==='
+    Write-Host $dstHash
+    if ($dstHash -ne $srcHash) { Write-Stop "hash mismatch after copy - restore from $backupDir" }
+    Write-Host 'Hash matches.'
+    Write-Host ''
+    Write-Host 'Rollback commands (elevated PowerShell):'
+    $letter = $script:EspLetter
+    Write-Host ("  mountvol {0}: /S" -f $letter)
+    if ($haveOld) {
+        Write-Host ("  copy /Y `"{0}`" {1}:\EFI\tools\vtoy_picker.efi" -f (Join-Path $backupDir 'vtoy_picker.efi'), $letter)
+    } else {
+        Write-Host ("  del {0}:\EFI\tools\vtoy_picker.efi" -f $letter)
+    }
+    Write-Host ("  mountvol {0}: /D" -f $letter)
+    Write-Host 'DONE - no BCD changes, not rebooting.'
+}
+finally {
+    Dismount-EspIfOurs
+}

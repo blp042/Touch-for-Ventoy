@@ -458,7 +458,6 @@ static VOID ApplySavedMode(VOID)
 
 /* v4 forward declarations */
 static CHAR16 gStarLabel[MAX_BUTTONS];
-static VOID BootSettings(VOID);
 
 /* ================================ input =================================== */
 typedef enum { EV_NONE, EV_KEY, EV_TAP } EV_TYPE;
@@ -623,10 +622,12 @@ typedef struct {
     const CHAR16 *label;
     UINT32 color;
     BOOLEAN enabled, keep_tail, left;
+    UINTN tscale;                 /* v4.2: label scale, 0 = gScale */
 } BUTTON;
 static BUTTON gBtn[MAX_BUTTONS];
 static UINTN  gNBtn;
 static INTN   gFocus = 0;          /* keyboard focus index                    */
+static BOOLEAN gFocusVisible = FALSE; /* yellow ring only after keyboard navigation */
 static BOOLEAN gReportMiss = FALSE; /* RunButtons returns ID_MISS for taps outside buttons */
 #define ID_MISS (-2)
 /* v4: while the auto-boot countdown runs, any tap (or key) cancels it; returns ID_CANCELLED */
@@ -641,6 +642,7 @@ static VOID AddBtn(INTN x, INTN y, INTN w, INTN h, INTN id, const CHAR16 *label,
     BUTTON *b = &gBtn[gNBtn++];
     b->x = x; b->y = y; b->w = w; b->h = h; b->id = id; b->label = label;
     b->color = en ? color : C_BTN_DIS; b->enabled = en; b->keep_tail = tail; b->left = FALSE;
+    b->tscale = 0;
 }
 
 static VOID DrawBtn(BUTTON *b, BOOLEAN pressed, BOOLEAN focus)
@@ -648,10 +650,12 @@ static VOID DrawBtn(BUTTON *b, BOOLEAN pressed, BOOLEAN focus)
     Fill(b->x, b->y, b->w, b->h, pressed ? C_PRESS : b->color);
     Frame(b->x - 4, b->y - 4, b->w + 8, b->h + 8, 4, focus ? C_FOCUS : C_BG);  /* erase old focus ring */
     UINT32 tc = b->enabled ? C_TEXT : C_TEXT_DIM;
-    if (b->left || b->keep_tail || TextW(b->label, gScale) > (UINTN)b->w - 32) {
-        DrawText(b->x + 16, b->y + (b->h - 16 * (INTN)gScale) / 2, b->label, gScale, tc, b->w - 32, b->keep_tail);
+    UINTN sc = b->tscale ? b->tscale : gScale;
+    if (b->left || b->keep_tail || TextW(b->label, sc) > (UINTN)b->w - 16) {
+        DrawText(b->x + 8, b->y + (b->h - 16 * (INTN)sc) / 2, b->label, sc, tc, b->w - 16, b->keep_tail);
     } else {
-        DrawTextCentered(b->x, b->y, b->w, b->h, b->label, gScale, tc);
+        INTN tw = TextW(b->label, sc);
+        DrawText(b->x + (b->w - tw) / 2, b->y + (b->h - 16 * (INTN)sc) / 2, b->label, sc, tc, b->w - 8, FALSE);
     }
 }
 
@@ -660,8 +664,10 @@ static VOID DrawAllBtns(VOID)
     if (gFocus >= (INTN)gNBtn) gFocus = gNBtn ? gNBtn - 1 : 0;
     /* never leave the keyboard focus on a disabled button */
     for (UINTN k = 0; gNBtn && k < gNBtn && !gBtn[gFocus].enabled; k++) gFocus = (gFocus + 1) % gNBtn;
-    for (UINTN i = 0; i < gNBtn; i++) DrawBtn(&gBtn[i], FALSE, (INTN)i == gFocus);
+    for (UINTN i = 0; i < gNBtn; i++) DrawBtn(&gBtn[i], FALSE, gFocusVisible && (INTN)i == gFocus);
 }
+
+static BOOLEAN gInSettings = FALSE;
 
 static VOID DebugOverlay(VOID)
 {
@@ -669,7 +675,9 @@ static VOID DebugOverlay(VOID)
     CHAR16 t[120];
     Crosshair(gDbgX, gDbgY);
     SPrint(t, sizeof(t), L"raw %ld,%ld -> %d,%d", gDbgRX, gDbgRY, gDbgX, gDbgY);
-    DrawText(8, gLH - 16 * 2 - 8, t, 2, C_CROSS, gLW - 16, FALSE);
+    /* On Settings the readout is the status line under the title, so don't cover Save/Back. */
+    if (!gInSettings)
+        DrawText(8, gLH - 16 * 2 - 8, t, 2, C_CROSS, gLW - 16, FALSE);
 }
 
 /* Run the event loop for the current button set; returns the button id, or
@@ -696,8 +704,10 @@ static INTN RunButtons(UINTN timeout_ms)
                 continue;
             }
             if (sc == SCAN_DOWN || sc == SCAN_RIGHT || ch == CHAR_TAB) {
+                gFocusVisible = TRUE;
                 do { gFocus = (gFocus + 1) % gNBtn; } while (!gBtn[gFocus].enabled && gFocus != old);
             } else if (sc == SCAN_UP || sc == SCAN_LEFT) {
+                gFocusVisible = TRUE;
                 do { gFocus = (gFocus + gNBtn - 1) % gNBtn; } while (!gBtn[gFocus].enabled && gFocus != old);
             } else if (sc == SCAN_PAGE_DOWN) return 9001;  /* next page */
             else if (sc == SCAN_PAGE_UP) return 9000;       /* prev page */
@@ -708,6 +718,7 @@ static INTN RunButtons(UINTN timeout_ms)
             continue;
         }
         /* tap */
+        gFocusVisible = FALSE;
         gDbgX = ev.x; gDbgY = ev.y; gDbgRX = ev.rawx; gDbgRY = ev.rawy;
         for (UINTN i = 0; i < gNBtn; i++) {
             BUTTON *b = &gBtn[i];
@@ -853,55 +864,298 @@ static BOOLEAN Calibrate(VOID)
     return TRUE;
 }
 
-/* Crosshair test screen: every tap draws a crosshair + coordinates. */
+static BOOLEAN gCdArmed = FALSE;
+static BOOLEAN gCdDone = FALSE;
+static VOID UpdateDefNote(VOID);
+static const INTN kTimers[] = { 0, 3, 5, 10, 20, 30 };
+
+static VOID RestoreEntryMode(UINT32 entryMode)
+{
+    if (gGop->Mode->Mode == entryMode) return;
+    if (!ApplyModeNumber(entryMode))
+        Log(L"could not restore mode %d", entryMode);
+}
+
+/* v4.2: one Settings screen. Touch test (tap anywhere for a crosshair), Calibrate,
+ * Debug and Undo, plus the auto-boot timer, Remember last boot option, rotation
+ * and the resolution list. One Save and one Back. Edits are previewed live and
+ * written only by Save. Back / Esc discard them, including calibration and debug. */
+#define ID_TIMER_BASE 300
+#define ID_REMEMBER   400
+#define ID_MODE_BASE  500
+#define ID_MODE_NATIVE 560
+#define ID_MODE_PREV  561
+#define ID_MODE_NEXT  562
+#define ID_SET_SAVE   1
+#define ID_SET_CAL    2
+#define ID_SET_DEBUG  4
+#define ID_SET_UNDO   5
+#define ID_SET_BACK   6
+#define ID_ROTATE_BS  571
+
+static BOOLEAN SettingsDirty(const CONFIG *saved)
+{
+    return saved->autoboot != gCfg.autoboot || saved->remember_last != gCfg.remember_last ||
+           saved->rotate != gCfg.rotate || saved->mode_w != gCfg.mode_w || saved->mode_h != gCfg.mode_h ||
+           saved->debug != gCfg.debug || saved->swap != gCfg.swap || saved->invx != gCfg.invx ||
+           saved->invy != gCfg.invy || saved->ax != gCfg.ax || saved->bx != gCfg.bx ||
+           saved->ay != gCfg.ay || saved->by != gCfg.by;
+}
+
+static VOID RestoreSettings(const CONFIG *saved, UINT32 entryMode)
+{
+    CHAR8 def[512], last[512];
+    CopyMem(def, gCfg.def, sizeof(def));
+    CopyMem(last, gCfg.last, sizeof(last));
+    gCfg = *saved;
+    /* stars and last-booted are saved immediately elsewhere; do not roll them back */
+    CopyMem(gCfg.def, def, sizeof(def));
+    CopyMem(gCfg.last, last, sizeof(last));
+    RestoreEntryMode(entryMode);
+    SetupLogical();
+}
+
+static UINTN FitLabelScale(const CHAR16 *label, INTN w)
+{
+    UINTN sc = gScale;
+    while (sc > 1 && TextW(label, sc) > (UINTN)(w - 12)) sc--;
+    return sc;
+}
+
 static VOID TouchTest(VOID)
 {
-    CONFIG before = gCfg;
+    UINTN mpage = 0;
+    gInSettings = TRUE;
+    CONFIG saved = gCfg;
+    UINT32 entryMode = gGop->Mode->Mode;
+    BOOLEAN justSaved = FALSE;
     for (;;) {
-        UINTN s = gScale, pad = 8 * s;
-        CHAR16 l1[160], l2[160];
+        BOOLEAN dirty = SettingsDirty(&saved);
+        BOOLEAN landscape = gLW >= gLH;
+        UINTN s = gScale, pad = landscape ? 4 * s : 5 * s;
+        if (pad < 6) pad = 6;
+        INTN bh = landscape ? (16 * (INTN)s + 18) : (16 * (INTN)s + 28);
+        if (bh < 52) bh = 52;
+        if (gLH < 700 && bh > 56) bh = 56;
+        INTN head = 16 * s + 2 * pad;
+        INTN ts = s > 1 ? s - 1 : 1;
+
         Fill(0, 0, gLW, gLH, C_BG);
-        Fill(0, 0, gLW, 16 * s + 2 * pad, C_HEAD);
-        DrawText(pad, pad, L"Settings / touch test - tap anywhere", s, C_TEXT, gLW - 2 * pad, FALSE);
-        SPrint(l1, sizeof(l1), L"GOP %dx%d  rotate %d  swap %d invX %d invY %d  fit x*%d/10000 off %d, y*%d/10000 off %d  pointers %d",
-               gPW, gPH, gCfg.rotate, gCfg.swap, gCfg.invx, gCfg.invy, gCfg.ax, gCfg.bx, gCfg.ay, gCfg.by, gNPtr);
-        DrawText(pad, 16 * s + 3 * pad, l1, 2, C_TEXT_DIM, gLW - 2 * pad, FALSE);
-        if (gNPtr) {
-            SPrint(l2, sizeof(l2), L"digitizer X %ld..%ld  Y %ld..%ld", gPtr[0]->Mode->AbsoluteMinX,
-                   gPtr[0]->Mode->AbsoluteMaxX, gPtr[0]->Mode->AbsoluteMinY, gPtr[0]->Mode->AbsoluteMaxY);
-            DrawText(pad, 16 * s + 3 * pad + 40, l2, 2, C_TEXT_DIM, gLW - 2 * pad, FALSE);
+        Fill(0, 0, gLW, head, C_HEAD);
+        DrawText(pad, pad, L"Settings", s, C_TEXT, gLW - 2 * pad, FALSE);
+        gNBtn = 0; ZeroMem(gStarLabel, sizeof(gStarLabel));
+
+        INTN y = head + pad;
+        /* v4.2: no dedicated touch-test area. Debug shows a small status line and tap marker. */
+        if (gCfg.debug) {
+            CHAR16 l1[200], l2[80];
+            l2[0] = 0;
+            SPrint(l1, sizeof(l1), L"Debug: GOP %dx%d rotate %d swap %d invX %d invY %d",
+                   gPW, gPH, gCfg.rotate, gCfg.swap, gCfg.invx, gCfg.invy);
+            if (gDbgX >= 0)
+                SPrint(l2, sizeof(l2), L"raw %ld,%ld -> %d,%d", gDbgRX, gDbgRY, gDbgX, gDbgY);
+            else
+                SPrint(l2, sizeof(l2), L"pointers %d", gNPtr);
+            CHAR16 one[280];
+            SPrint(one, sizeof(one), L"%s  %s", l1, l2);
+            if (TextW(one, ts) <= (UINTN)(gLW - 2 * pad)) {
+                DrawText(pad, y, one, ts, C_TEXT_DIM, gLW - 2 * pad, FALSE);
+                y += 16 * ts + pad / 2;
+            } else {
+                DrawText(pad, y, l1, ts, C_TEXT_DIM, gLW - 2 * pad, FALSE);
+                y += 16 * ts + 2;
+                DrawText(pad, y, l2, ts, C_TEXT_DIM, gLW - 2 * pad, FALSE);
+                y += 16 * ts + pad / 2;
+            }
         }
-        if (gDbgX >= 0) {
-            CHAR16 t[120];
-            Crosshair(gDbgX, gDbgY);
-            SPrint(t, sizeof(t), L"raw %ld,%ld -> %d,%d", gDbgRX, gDbgRY, gDbgX, gDbgY);
-            DrawText(pad, 16 * s + 3 * pad + 80, t, s > 1 ? s - 1 : 1, C_CROSS, gLW - 2 * pad, FALSE);
+
+        DrawText(pad, y, L"Auto-boot countdown (boots the starred default; any tap cancels)", ts, C_TEXT, gLW - 2 * pad, FALSE);
+        y += 16 * ts + pad / 2;
+        INTN tw = (gLW - 7 * pad) / 6;
+        static CHAR16 *tl[6] = { L"Off", L"3 s", L"5 s", L"10 s", L"20 s", L"30 s" };
+        for (INTN i = 0; i < 6; i++) {
+            AddBtn(pad + i * (tw + pad), y, tw, bh, ID_TIMER_BASE + i, tl[i],
+                   gCfg.autoboot == kTimers[i] ? C_BTN_DEF : C_BTN, TRUE, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(tl[i], tw);
         }
-        gNBtn = 0;
-        INTN bh = 110, bw = (gLW - 4 * pad) / 3, y1 = gLH - 2 * bh - 2 * pad, y2 = gLH - bh - pad;
-        /* v4 */
-        AddBtn(pad, y1 - bh - pad, gLW - 2 * pad, bh, 7, L"Boot & display: auto-boot, default, resolution", C_BTN_ACT, TRUE, FALSE);
-        AddBtn(pad, y1, bw, bh, 1, L"Save", C_BTN_DEF, TRUE, FALSE);
-        AddBtn(2 * pad + bw, y1, bw, bh, 2, L"Calibrate", C_BTN_ACT, gNPtr > 0, FALSE);
-        AddBtn(3 * pad + 2 * bw, y1, bw, bh, 3, L"Rotate UI", C_BTN_ACT, TRUE, FALSE);
-        AddBtn(pad, y2, bw, bh, 4, gCfg.debug ? L"Debug: on" : L"Debug: off", C_BTN, TRUE, FALSE);
-        AddBtn(2 * pad + bw, y2, bw, bh, 5, L"Undo", C_BTN, TRUE, FALSE);
-        AddBtn(3 * pad + 2 * bw, y2, bw, bh, 6, L"Back", C_BTN_RED, TRUE, FALSE);
-        DrawAllBtns(); Present();
+        y += bh + pad;
+
+        static CHAR16 rls[2][48] = { L"Remember last boot option: off", L"Remember last boot option: on" };
+        static CHAR16 rotl[4][44];
+        INTN ri = gCfg.rotate == 90 ? 1 : gCfg.rotate == 180 ? 2 : gCfg.rotate == 270 ? 3 : 0;
+        SPrint(rotl[ri], sizeof(rotl[ri]), L"Rotate screen: %d degrees (tap to turn)", gCfg.rotate);
+        if (landscape) {
+            INTN hw = (gLW - 3 * pad) / 2;
+            AddBtn(pad, y, hw, bh, ID_REMEMBER, rls[gCfg.remember_last ? 1 : 0],
+                   gCfg.remember_last ? C_BTN_DEF : C_BTN, TRUE, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(rls[gCfg.remember_last ? 1 : 0], hw);
+            AddBtn(2 * pad + hw, y, gLW - 3 * pad - hw, bh, ID_ROTATE_BS, rotl[ri],
+                   gCfg.rotate ? C_BTN_DEF : C_BTN, TRUE, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(rotl[ri], gLW - 3 * pad - hw);
+            y += bh + pad;
+        } else {
+            AddBtn(pad, y, gLW - 2 * pad, bh, ID_REMEMBER, rls[gCfg.remember_last ? 1 : 0],
+                   gCfg.remember_last ? C_BTN_DEF : C_BTN, TRUE, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(rls[gCfg.remember_last ? 1 : 0], gLW - 2 * pad);
+            y += bh + pad;
+            AddBtn(pad, y, gLW - 2 * pad, bh, ID_ROTATE_BS, rotl[ri],
+                   gCfg.rotate ? C_BTN_DEF : C_BTN, TRUE, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(rotl[ri], gLW - 2 * pad);
+            y += bh + pad;
+        }
+
+        INTN backH = bh, backY = gLH - backH - pad;
+        INTN indH = 16 * ts + pad / 2;
+        INTN indY = backY - indH;
+        INTN toolH = bh;
+        INTN toolY = indY - toolH - pad;
+        INTN navH = bh;
+
+        /* space left for the resolution list, reserving a nav row first */
+        INTN listTop = y + 16 * ts + pad / 2;
+        INTN avail = toolY - pad - navH - pad - listTop;
+        /* The firmware mode that matches the startup (native) size is the Default button.
+         * Do not list that same size again. */
+        UINTN nShown = 0;
+        static UINTN shown[MAX_MODES];
+        for (UINTN i = 0; i < gNModes; i++) {
+            if (gModes[i].w == gNativeW && gModes[i].h == gNativeH) continue;
+            shown[nShown++] = i;
+        }
+        UINTN total = nShown + 1;
+        INTN cols;
+        if (landscape) cols = gLW >= 1600 ? 6 : (gLW >= 1100 ? 5 : 4);
+        else cols = gLW >= 1000 ? 4 : (gLW >= 700 ? 3 : 2);
+        /* Yoga Book firmware offers only a handful of modes. Use fewer, wider
+         * columns so "1920x1200 (native)" stays at the normal label size. */
+        if (total <= 9) cols = (gLW >= 700) ? 3 : 2;
+        if (cols < 2) cols = 2;
+        INTN rws = avail / (bh + pad); if (rws < 1) rws = 1;
+        UINTN per = (UINTN)cols * (UINTN)rws;
+        UINTN pages = (total + per - 1) / per; if (!pages) pages = 1;
+        BOOLEAN needNav = pages > 1;
+        if (!needNav) {
+            avail += navH + pad;
+            rws = avail / (bh + pad); if (rws < 1) rws = 1;
+            per = (UINTN)cols * (UINTN)rws;
+            pages = (total + per - 1) / per; if (!pages) pages = 1;
+            needNav = pages > 1;
+        }
+        if (mpage >= pages) mpage = pages - 1;
+
+        CHAR16 t[200];
+        if (pages > 1)
+            SPrint(t, sizeof(t), L"Resolution: now %dx%d   (page %d/%d)", gPW, gPH, mpage + 1, pages);
+        else
+            SPrint(t, sizeof(t), L"Resolution: now %dx%d", gPW, gPH);
+        DrawText(pad, y, t, ts, C_TEXT, gLW - 2 * pad, FALSE);
+        y += 16 * ts + pad / 2;
+
+        INTN mw = (gLW - (cols + 1) * pad) / cols;
+        static CHAR16 ml[MAX_MODES + 1][40];
+        for (UINTN k = 0; k < per; k++) {
+            UINTN idx = mpage * per + k;
+            if (idx >= total) break;
+            INTN cx = pad + (INTN)(k % (UINTN)cols) * (mw + pad);
+            INTN cy = y + (INTN)(k / (UINTN)cols) * (bh + pad);
+            if (idx == 0) {
+                SPrint(ml[0], sizeof(ml[0]), L"%dx%d (native)", gNativeW, gNativeH);
+                BOOLEAN cur = (gPW == gNativeW && gPH == gNativeH);
+                AddBtn(cx, cy, mw, bh, ID_MODE_NATIVE, ml[0], cur ? C_BTN_DEF : C_BTN, TRUE, FALSE);
+            } else {
+                UINTN mi = shown[idx - 1];
+                GMODE *m = &gModes[mi];
+                BOOLEAN cur = m->w == gPW && m->h == gPH;
+                SPrint(ml[idx], sizeof(ml[idx]), L"%dx%d", m->w, m->h);
+                AddBtn(cx, cy, mw, bh, ID_MODE_BASE + (INTN)mi, ml[idx], cur ? C_BTN_DEF : C_BTN, TRUE, FALSE);
+            }
+            gBtn[gNBtn - 1].tscale = FitLabelScale(gBtn[gNBtn - 1].label, mw);
+        }
+
+        if (gModeNote[0])
+            DrawText(pad, toolY - 16 * ts - 2, gModeNote, ts, C_PRESS, gLW - 2 * pad, FALSE);
+        if (needNav) {
+            INTN ny = toolY - navH - pad, nw = (gLW - 3 * pad) / 2;
+            if (gModeNote[0]) ny -= 16 * ts;
+            AddBtn(pad, ny, nw, navH, ID_MODE_PREV, L"< Prev resolutions", C_BTN_ACT, mpage > 0, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(L"< Prev resolutions", nw);
+            AddBtn(2 * pad + nw, ny, nw, navH, ID_MODE_NEXT, L"More resolutions >", C_BTN_ACT, mpage + 1 < pages, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(L"More resolutions >", nw);
+        }
+
+        {
+            INTN cw = (gLW - 4 * pad) / 3;
+            AddBtn(pad, toolY, cw, toolH, ID_SET_CAL, L"Calibrate", C_BTN_ACT, gNPtr > 0, FALSE);
+            AddBtn(2 * pad + cw, toolY, cw, toolH, ID_SET_DEBUG, gCfg.debug ? L"Debug: on" : L"Debug: off", C_BTN, TRUE, FALSE);
+            AddBtn(3 * pad + 2 * cw, toolY, gLW - 4 * pad - 2 * cw, toolH, ID_SET_UNDO, L"Undo changes", C_BTN, TRUE, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(L"Undo changes", gLW - 4 * pad - 2 * cw);
+        }
+
+        if (dirty)
+            DrawText(pad, indY, L"Unsaved changes - tap Save to keep them, Back to discard", ts, C_PRESS, gLW - 2 * pad, FALSE);
+        else if (justSaved)
+            DrawText(pad, indY, L"Saved.", ts, C_BTN_DEF, gLW - 2 * pad, FALSE);
+        {
+            INTN bw2 = (gLW - 3 * pad) / 2;
+            AddBtn(pad, backY, bw2, backH, ID_SET_SAVE, L"Save", dirty ? C_BTN_DEF : C_BTN_ACT, TRUE, FALSE);
+            AddBtn(2 * pad + bw2, backY, gLW - 3 * pad - bw2, backH, ID_SET_BACK, L"Back", C_BTN_RED, TRUE, FALSE);
+        }
+        DrawAllBtns();
+        if (gCfg.debug && gDbgX >= 0) Crosshair(gDbgX, gDbgY);  /* overlay, after the buttons */
+        Present();
+
         gReportMiss = TRUE;
         INTN r = RunButtons(0);
         gReportMiss = FALSE;
-        switch (r) {
-        case 1: if (EFI_ERROR(SaveConfig())) ErrorBox(L"Save failed", L"Could not write vtoy_picker.cfg next to the picker (read-only volume?)."); else return;
-                break;
-        case 2: Calibrate(); gDbgX = -1; break;
-        case 3: gCfg.rotate = (gCfg.rotate + 90) % 360; SetupLogical(); gDbgX = -1; break;
-        case 4: gCfg.debug = !gCfg.debug; break;
-        case 5: gCfg = before; SetupLogical(); gDbgX = -1; break;
-        case 7: BootSettings(); break;
-        case 6: case -1: return;
-        default: break; /* tap outside buttons: crosshair already updated */
+
+        if (r >= ID_TIMER_BASE && r < ID_TIMER_BASE + 6) {
+            gCfg.autoboot = kTimers[r - ID_TIMER_BASE];
+            gCdDone = FALSE; gCdArmed = FALSE;
+        } else if (r == ID_ROTATE_BS) {
+            gCfg.rotate = (gCfg.rotate + 90) % 360;
+            SetupLogical();
+            mpage = 0;
+            Log(L"rotate set to %d, logical %dx%d", gCfg.rotate, gLW, gLH);
+        } else if (r == ID_REMEMBER) {
+            gCfg.remember_last = !gCfg.remember_last;
+            gCdDone = FALSE; gCdArmed = FALSE;
+        } else if (r == ID_MODE_NATIVE || (r >= ID_MODE_BASE && r < ID_MODE_BASE + MAX_MODES)) {
+            UINT32 m, w, h;
+            if (r == ID_MODE_NATIVE) { m = gNativeMode; w = 0; h = 0; }
+            else { GMODE *g = &gModes[r - ID_MODE_BASE]; m = g->mode; w = g->w; h = g->h; }
+            gModeNote[0] = 0;
+            if (ApplyModeNumber(m)) { gCfg.mode_w = w; gCfg.mode_h = h; mpage = 0; }
+            else SPrint(gModeNote, sizeof(gModeNote), L"The firmware refused that resolution; keeping %dx%d.", gPW, gPH);
+        } else if (r == ID_MODE_PREV) { if (mpage) mpage--; }
+        else if (r == ID_MODE_NEXT) { mpage++; }
+        else if (r == ID_SET_CAL) { Calibrate(); gDbgX = -1; }
+        else if (r == ID_SET_DEBUG) { gCfg.debug = !gCfg.debug; }
+        else if (r == ID_SET_UNDO) {
+            RestoreSettings(&saved, entryMode);
+            gDbgX = -1;
+            justSaved = FALSE;
+            Log(L"settings undo: rotate=%d mode=%dx%d", gCfg.rotate, gCfg.mode_w, gCfg.mode_h);
+        } else if (r == ID_SET_SAVE) {
+            if (EFI_ERROR(SaveConfig())) {
+                ErrorBox(L"Save failed", L"Could not write vtoy_picker.cfg next to the picker (read-only volume?).");
+            } else {
+                saved = gCfg;
+                entryMode = gGop->Mode->Mode;
+                justSaved = TRUE;
+                Log(L"settings saved: autoboot=%d remember_last=%d rotate=%d mode=%dx%d",
+                    gCfg.autoboot, gCfg.remember_last, gCfg.rotate, gCfg.mode_w, gCfg.mode_h);
+            }
+        } else if (r == ID_SET_BACK || r == -1) {
+            if (dirty) {
+                RestoreSettings(&saved, entryMode);
+                Log(L"settings discarded: rotate=%d mode=%dx%d, GOP %dx%d",
+                    gCfg.rotate, gCfg.mode_w, gCfg.mode_h, gPW, gPH);
+            }
+            gInSettings = FALSE;
+            return;
         }
+        if (r != ID_SET_SAVE) justSaved = FALSE;
+        UpdateDefNote();
     }
 }
 
@@ -1415,8 +1669,6 @@ enum { ID_STAR_BASE = 10000, ID_STAR_WIN = 11000, ID_CANCEL = 11001, ID_BOOTSET 
 #define DEF_WIN     (-2)
 #define DEF_MISSING (-3)
 
-static BOOLEAN gCdArmed = FALSE;     /* countdown running                          */
-static BOOLEAN gCdDone = FALSE;      /* countdown cancelled, fired or not applicable */
 static UINT64  gCdStart = 0;         /* gTicks when the countdown (re)started       */
 static CHAR16  gDefNote[200];        /* e.g. missing default                        */
 
@@ -1542,125 +1794,7 @@ static VOID DrawAllBtnsStar(VOID)
     for (UINTN k = 0; gNBtn && k < gNBtn && !gBtn[gFocus].enabled; k++) gFocus = (gFocus + 1) % gNBtn;
     for (UINTN i = 0; i < gNBtn; i++) {
         if (gStarLabel[i]) DrawStarBtn(&gBtn[i], i, FALSE);
-        else DrawBtn(&gBtn[i], FALSE, (INTN)i == gFocus);
-    }
-}
-
-/* ---- boot & display settings screen ---- */
-static const INTN kTimers[] = { 0, 3, 5, 10, 20, 30 };
-#define ID_TIMER_BASE 300
-#define ID_REMEMBER   400
-#define ID_MODE_BASE  500
-#define ID_MODE_NATIVE 560
-#define ID_MODE_PREV  561
-#define ID_MODE_NEXT  562
-#define ID_BS_BACK    570
-
-static VOID BootSettings(VOID)
-{
-    UINTN mpage = 0;
-    for (;;) {
-        UINTN s = gScale, pad = 6 * s;
-        INTN bh = 16 * s + 40; if (bh < 80) bh = 80;
-        INTN head = 16 * s + 2 * pad;
-        Fill(0, 0, gLW, gLH, C_BG);
-        Fill(0, 0, gLW, head, C_HEAD);
-        DrawText(pad, pad, L"Boot & display settings", s, C_TEXT, gLW - 2 * pad, FALSE);
-        gNBtn = 0; ZeroMem(gStarLabel, sizeof(gStarLabel));
-
-        INTN y = head + pad;
-        INTN ts = s > 1 ? s - 1 : 1;
-        DrawText(pad, y, L"Auto-boot countdown (boots the starred default; any tap cancels)", ts, C_TEXT, gLW - 2 * pad, FALSE);
-        y += 16 * ts + pad / 2;
-        INTN tw = (gLW - 7 * pad) / 6;
-        for (INTN i = 0; i < 6; i++) {
-            CHAR16 lab[16];
-            if (kTimers[i] == 0) SPrint(lab, sizeof(lab), L"Off"); else SPrint(lab, sizeof(lab), L"%d s", kTimers[i]);
-            /* labels must persist until the buttons are drawn: use static strings */
-            static CHAR16 *tl[6] = { L"Off", L"3 s", L"5 s", L"10 s", L"20 s", L"30 s" };
-            AddBtn(pad + i * (tw + pad), y, tw, bh, ID_TIMER_BASE + i, tl[i],
-                   gCfg.autoboot == kTimers[i] ? C_BTN_DEF : C_BTN, TRUE, FALSE);
-        }
-        y += bh + pad;
-        CHAR16 rl[80];
-        SPrint(rl, sizeof(rl), L"Remember my last choice: %s", gCfg.remember_last ? L"on" : L"off");
-        static CHAR16 rls[2][48] = { L"Remember my last choice: off", L"Remember my last choice: on" };
-        AddBtn(pad, y, gLW - 2 * pad, bh, ID_REMEMBER, rls[gCfg.remember_last ? 1 : 0],
-               gCfg.remember_last ? C_BTN_DEF : C_BTN, TRUE, FALSE);
-        y += bh + pad;
-
-        /* resolution */
-        INTN backH = bh, backY = gLH - backH - pad;
-        INTN navH = bh;
-        BOOLEAN needNav;
-        INTN avail = backY - pad - navH - pad - (y + 16 * ts + pad / 2);
-        INTN cols = gLW >= 1000 ? 4 : 2;
-        INTN rws = avail / (bh + pad); if (rws < 1) rws = 1;
-        UINTN per = cols * rws;
-        UINTN total = gNModes + 1;                   /* + "firmware default" */
-        UINTN pages = (total + per - 1) / per; if (!pages) pages = 1;
-        needNav = pages > 1;
-        if (!needNav) avail += navH + pad;
-        rws = avail / (bh + pad); if (rws < 1) rws = 1;
-        per = cols * rws;
-        pages = (total + per - 1) / per; if (!pages) pages = 1;
-        if (mpage >= pages) mpage = pages - 1;
-
-        CHAR16 t[200];
-        SPrint(t, sizeof(t), L"Resolution: now %dx%d%s   (page %d/%d)", gPW, gPH,
-               (gCfg.mode_w && gCfg.mode_h) ? L"" : L", firmware default", mpage + 1, pages);
-        DrawText(pad, y, t, ts, C_TEXT, gLW - 2 * pad, FALSE);
-        y += 16 * ts + pad / 2;
-        INTN mw = (gLW - (cols + 1) * pad) / cols;
-        static CHAR16 ml[MAX_MODES + 1][40];
-        for (UINTN k = 0; k < per; k++) {
-            UINTN idx = mpage * per + k;
-            if (idx >= total) break;
-            INTN cx = pad + (k % cols) * (mw + pad), cy = y + (k / cols) * (bh + pad);
-            if (idx == 0) {
-                SPrint(ml[0], sizeof(ml[0]), L"Default %dx%d", gNativeW, gNativeH);
-                AddBtn(cx, cy, mw, bh, ID_MODE_NATIVE, ml[0], (!gCfg.mode_w || !gCfg.mode_h) ? C_BTN_DEF : C_BTN_ACT, TRUE, FALSE);
-            } else {
-                GMODE *m = &gModes[idx - 1];
-                BOOLEAN cur = m->w == gPW && m->h == gPH;
-                BOOLEAN saved = (UINT32)gCfg.mode_w == m->w && (UINT32)gCfg.mode_h == m->h;
-                SPrint(ml[idx], sizeof(ml[idx]), L"%dx%d%s", m->w, m->h, cur ? L"  (now)" : L"");
-                AddBtn(cx, cy, mw, bh, ID_MODE_BASE + (INTN)(idx - 1), ml[idx], saved ? C_BTN_DEF : (cur ? C_BTN_ACT : C_BTN), TRUE, FALSE);
-            }
-        }
-        if (gModeNote[0]) DrawText(pad, backY - (needNav ? navH + pad : 0) - 16 * ts - 4, gModeNote, ts, C_PRESS, gLW - 2 * pad, FALSE);
-        if (needNav) {
-            INTN ny = backY - navH - pad, nw = (gLW - 3 * pad) / 2;
-            AddBtn(pad, ny, nw, navH, ID_MODE_PREV, L"< Prev resolutions", C_BTN_ACT, mpage > 0, FALSE);
-            AddBtn(2 * pad + nw, ny, nw, navH, ID_MODE_NEXT, L"More resolutions >", C_BTN_ACT, mpage + 1 < pages, FALSE);
-        }
-        AddBtn(pad, backY, gLW - 2 * pad, backH, ID_BS_BACK, L"Back", C_BTN_RED, TRUE, FALSE);
-        DrawAllBtns(); Present();
-
-        INTN r = RunButtons(0);
-        BOOLEAN save = TRUE;
-        if (r >= ID_TIMER_BASE && r < ID_TIMER_BASE + 6) {
-            gCfg.autoboot = kTimers[r - ID_TIMER_BASE];
-            gCdDone = FALSE; gCdArmed = FALSE;       /* new setting applies on return to the main screen */
-        } else if (r == ID_REMEMBER) {
-            gCfg.remember_last = !gCfg.remember_last;
-            gCdDone = FALSE; gCdArmed = FALSE;
-        } else if (r == ID_MODE_NATIVE || (r >= ID_MODE_BASE && r < ID_MODE_BASE + MAX_MODES)) {
-            UINT32 m, w, h;
-            if (r == ID_MODE_NATIVE) { m = gNativeMode; w = 0; h = 0; }
-            else { GMODE *g = &gModes[r - ID_MODE_BASE]; m = g->mode; w = g->w; h = g->h; }
-            gModeNote[0] = 0;
-            if (ApplyModeNumber(m)) { gCfg.mode_w = w; gCfg.mode_h = h; }
-            else {
-                SPrint(gModeNote, sizeof(gModeNote), L"The firmware refused that resolution; keeping %dx%d.", gPW, gPH);
-                save = FALSE;
-            }
-        } else if (r == ID_MODE_PREV) { if (mpage) mpage--; save = FALSE; }
-        else if (r == ID_MODE_NEXT) { mpage++; save = FALSE; }
-        else if (r == ID_BS_BACK || r == -1) return;
-        else save = FALSE;
-        if (save && EFI_ERROR(SaveConfig())) ErrorBox(L"Save failed", L"Could not write vtoy_picker.cfg next to the picker.");
-        UpdateDefNote();
+        else DrawBtn(&gBtn[i], FALSE, gFocusVisible && (INTN)i == gFocus);
     }
 }
 
@@ -1775,8 +1909,8 @@ static INTN MainScreen(UINTN *page)
         AddBtn(3 * pad + 2 * bw, y1, bw, bh, ID_RESTART, L"Restart",    C_BTN_ACT, TRUE, FALSE);
     else
         AddBtn(3 * pad + 2 * bw, y1, bw, bh, ID_ASIS,   L"Ventoy as-is",  C_BTN_ACT, gEfiH != NULL, FALSE);
-    AddBtn(pad,              y2, bw, bh, ID_SETUP,  L"Settings",      C_BTN, TRUE, FALSE);
-    AddBtn(2 * pad + bw,     y2, bw, bh, ID_ROTATE, L"Rotate",        C_BTN, TRUE, FALSE);
+    /* v4.1: Rotate moved to Settings -> Boot & display */
+    AddBtn(pad,              y2, 2 * bw + pad, bh, ID_SETUP,  L"Settings",      C_BTN, TRUE, FALSE);
     /* v3d: no Exit button - firmware starts the picker directly, so returning would dead-end.
      * Restart / Power off are always offered instead. */
     if (gNoVentoy)   /* Restart is already in the row above */
@@ -1977,7 +2111,6 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
         if (id == ID_PREV) { if (page) page--; }
         else if (id == ID_NEXT) page++;
         else if (id == ID_SETUP) TouchTest();
-        else if (id == ID_ROTATE) { gCfg.rotate = (gCfg.rotate + 90) % 360; SetupLogical(); SaveConfig(); }
         else if (id == ID_ASIS) { if (gEfiH) { gCdArmed = FALSE; gCdDone = TRUE; ChainloadVentoy(); } }
         else if (id == ID_WINDOWS) { gCdArmed = FALSE; gCdDone = TRUE; BootWindows(); }
         else if (id == ID_RESTART) { Fill(0, 0, gLW, gLH, 0); Present(); RT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL); }

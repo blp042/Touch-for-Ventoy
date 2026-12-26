@@ -14,11 +14,22 @@ should boot, then starts Ventoy.
 - Touch list of Ventoy images (`.iso`, `.wim`, `.img`, `.vhd`, `.vhdx`, `.efi`)
 - Touch list of Ventoy F6 menu entries from `\ventoy\ventoy_grub.cfg`
 - **Start Windows** button, which launches Windows Boot Manager
-- One-time touch calibration, plus rotation if the firmware framebuffer is sideways
-- Image scan that honors `VTOY_DEFAULT_SEARCH_ROOT` (and `.ventoyignore` / `VTOY_MAX_SEARCH_LEVEL`)
-- v4 auto-boot countdown with a **Cancel** button
-- Default star on each entry, and **Remember my last choice**
-- Resolution chooser for the modes the firmware reports
+- One **Settings** screen for auto-boot, remember-last, rotation, resolution,
+  calibration, and debug
+- Auto-boot timer: Off / 3 / 5 / 10 / 20 / 30 seconds, with a **Cancel** button
+- Default star on each entry, and **Remember last boot option**
+- **Rotate screen** and a resolution list; the firmware's startup mode is shown
+  once as `WxH (native)`
+- **Calibrate**, **Debug**, **Undo changes**, **Save**, and **Back**
+- Image scan that honors `VTOY_DEFAULT_SEARCH_ROOT` (and `.ventoyignore` /
+  `VTOY_MAX_SEARCH_LEVEL`)
+
+On first run the picker asks for a 3-tap calibration, then opens Settings.
+Calibration and the other Settings values are written only when you tap **Save**.
+**Back** or Esc discards unsaved changes. The debug readout and tap marker appear
+only when Debug is on. Selected timer and resolution buttons are green. The
+yellow focus ring appears only after keyboard navigation (arrows or Tab) and
+hides again on a tap.
 
 Keyboard input still works as a fallback (arrows, Enter, Esc).
 
@@ -28,7 +39,7 @@ Keyboard input still works as a fallback (arrows, Enter, Esc).
 - Ventoy already installed, with boot images on the stick
 - Administrator rights in Windows for install, update, and rollback
 - Secure Boot **off**, because `vtoy_picker.efi` is unsigned
-- One-time touch calibration on first run
+- One-time touch calibration on first run, confirmed with **Save**
 
 If the Ventoy data partition is exFAT, the firmware usually cannot read it
 until a read-only exFAT UEFI driver is loaded. See `docs/README-exfat.txt`.
@@ -78,14 +89,15 @@ debug=0
 zerobtn=1
 autoboot=10       countdown seconds, 0 = off (Off/3/5/10/20/30 in the UI)
 remember_last=0   1 = the last booted entry is the default
-mode_w=1920       saved resolution, 0 = firmware's mode
+mode_w=1920       saved resolution, 0 = firmware's native mode
 mode_h=1080
 default=/BootImages/rescue.iso   starred default; "@windows" = Start Windows; empty = none
 last=F6>Windows (internal)       last booted entry (same format)
 ```
 
 `default` and `last` hold a `VTOY_DEFAULT_IMAGE` value (`/path/file.iso` or
-`F6>Title`), or `@windows`.
+`F6>Title`), or `@windows`. Choosing the native resolution stores `mode_w=0`
+and `mode_h=0`.
 
 ## Ventoy menu resolution
 
@@ -124,72 +136,76 @@ make CC=gcc CFLAGS_EXTRA='-DROTATE_UI=90 -DTOUCH_DEBUG=1'
 The PowerShell helpers live in `scripts/`. Run them from an elevated
 PowerShell. They stop on unexpected conditions and do not reboot.
 
+Build the picker first, or place a `vtoy_picker.efi` next to the script.
+The scripts look for that file beside themselves, or take `-EfiPath`.
+
 `scripts/recon.ps1` is a read-only diagnostic: Secure Boot, disks, BCD,
 Ventoy stick contents, and the EFI system partition.
 
 ### Install
 
-`scripts/install.ps1` backs up the BCD, copies rEFInd and the picker onto the
-EFI system partition, and points `{bootmgr}` at rEFInd.
+`scripts/install.ps1` copies the picker to `\EFI\tools\vtoy_picker.efi` on the
+EFI system partition. It auto-detects the Ventoy data partition by looking for
+a volume with a `ventoy` folder or the Ventoy label. Pass `-VentoyDrive` if
+more than one match is found.
 
-It expects `install_bundle.zip` next to the script, with this layout:
+By default the installer leaves `{bootmgr}` pointing at Windows Boot Manager
+and adds a separate firmware boot entry named **Touch for Ventoy**
+(`bcdedit /copy {bootmgr}`). Start that entry from the firmware boot menu.
 
-```
-EFI/refind/          rEFInd files, including refind_x64.efi
-EFI/tools/vtoy_picker.efi
-EFI/tools/drivers/exfat_x64.efi
-```
-
-The default Ventoy stick letter is `J:`. Pass yours if it differs:
+`-ReplaceBootmgr` is opt-in. It retargets `{bootmgr}` at the picker and prints
+a warning, because Windows will no longer start by default until you roll the
+change back.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Stick E: -WhatIfOnly
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Stick E:
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -WhatIf
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -EfiPath .\vtoy_picker.efi
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -VentoyDrive E:
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -ReplaceBootmgr
 ```
 
-`-WhatIfOnly` runs the checks and changes nothing. Secure Boot must be off,
-the stick must contain `\ventoy\ventoy.json`, and `S:` must be free or already
-the `{bootmgr}` ESP. Backups go to `C:\BootBackup`, `<stick>\BootBackup`, and
-`S:\EFI\BootBackup`.
-
-Some later setups start the picker directly from Windows Boot Manager
-(`\EFI\tools\vtoy_picker.efi`) instead of through rEFInd. The update script
-accepts either path.
+`-WhatIf` (or `-WhatIfOnly`) runs the checks and changes nothing. Secure Boot
+must be off. The script mounts the EFI system partition on a free drive letter
+and unmounts it when it finishes. Backups go to a timestamped folder under
+`%ProgramData%\TouchForVentoy\`. The script prints the exact rollback commands.
 
 ### Update
 
-`scripts/update.ps1` replaces only `S:\EFI\tools\vtoy_picker.efi`. It expects
-`update_bundle.zip` next to the script, containing `EFI\tools\vtoy_picker.efi`.
-The previous picker is copied to `C:\BootBackup\picker_update_<timestamp>\`.
+`scripts/update.ps1` replaces only `\EFI\tools\vtoy_picker.efi`. It hash-checks
+the source file, backs up any existing picker, copies the new file, and
+hash-checks the copy.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -WhatIfOnly
-powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -WhatIf
+powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -EfiPath .\vtoy_picker.efi
 ```
 
-To undo an update, copy the backed-up `vtoy_picker.efi` back to
-`S:\EFI\tools\` (`mountvol S: /S` first if needed).
+To undo an update, use the rollback commands printed by the script.
 
 ### Rollback
 
-Restore Windows Boot Manager as the default boot path:
+The installer prints the exact commands for that run. In general:
 
 ```powershell
-mountvol S: /S
-bcdedit /set '{bootmgr}' path \EFI\Microsoft\Boot\bootmgfw.efi
-bcdedit /set '{bootmgr}' description "Windows Boot Manager"
-mountvol S: /D
+bcdedit /import "$env:ProgramData\TouchForVentoy\backup-<timestamp>\BCD.backup"
 ```
 
-Or import the BCD backup written by the installer:
+If a firmware entry was added, you can also delete that entry by its GUID:
 
 ```powershell
-bcdedit /import C:\BootBackup\BCD.backup
+bcdedit /delete "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}"
 ```
 
-After Windows boots normally you can remove `S:\EFI\refind` and `S:\EFI\tools`
-if you no longer want the picker. Keep the BCD backup until you are sure the
-machine boots.
+If `-ReplaceBootmgr` was used, restore Windows Boot Manager:
+
+```powershell
+bcdedit /set "{bootmgr}" path \EFI\Microsoft\Boot\bootmgfw.efi
+bcdedit /set "{bootmgr}" description "Windows Boot Manager"
+```
+
+Keep the BCD backup until you are sure the machine boots. After Windows boots
+normally you can remove `\EFI\tools\vtoy_picker.efi` if you no longer want the
+picker.
 
 If Windows will not start, a Linux live system on the Ventoy stick can copy
 the exported BCD back onto the internal ESP and, if needed, add a firmware
@@ -205,7 +221,7 @@ entry for `\EFI\Microsoft\Boot\bootmgfw.efi`. The longer recovery notes are in
 | `docs/DEVELOPER_NOTES.md` | Detailed original notes, testing, and recovery |
 | `docs/README-exfat.txt` | Optional EfiFs exFAT driver notes |
 | `Makefile` | gnu-efi build |
-| `CHANGELOG.md` | v4 changes |
+| `CHANGELOG.md` | v4, v4.1, and v4.2 changes |
 | `NOTICE` | Third-party credits |
 | `LICENSE` | MIT license for this project's own sources |
 

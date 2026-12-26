@@ -1,11 +1,16 @@
 # Developer notes (original project README)
 
-These notes are the detailed original README for vtoy_picker / Touch for Ventoy.
+These notes are the detailed original README for vtoy_picker / Touch for Ventoy v4.2.
 Personal names, machine names, and user-specific recovery-disk names have been
 replaced with generic wording. Paths such as `test/`, `screens/`, `deploy/`,
 and `drivers/exfat_x64.efi` refer to the development workspace used while
-writing the picker; this repository snapshot contains the v4 source, Makefile,
+writing the picker; this repository snapshot contains the v4.2 source, Makefile,
 scripts, and documentation.
+
+The current Windows install and update steps are in the root `README.md` and
+`scripts/`. Those scripts copy `vtoy_picker.efi` to `\EFI\tools\vtoy_picker.efi`.
+They do not install rEFInd. The older rEFInd install notes below are kept as
+historical developer notes.
 
 # vtoy_picker.efi: a touch boot picker for Ventoy (Lenovo Yoga Book YB1-X91F)
 
@@ -113,12 +118,12 @@ If the data partition is writable by a firmware driver (e.g. FAT32), normal file
 
 * **First run**: three red targets appear one after another. Tap each centre. The picker tries all 8
   swap/invert combinations and keeps the best one, then fits per-axis scale/offset. After that comes the
-  **Touch test** screen: every tap draws a red crosshair and prints `raw x,y -> x,y`. Tap **Save** to write
+  **Settings** screen (v4.2; there is no separate touch-test area). Tap **Save** to write
   `\EFI\tools\vtoy_picker.cfg`. (Esc, or 60 s with no touch, skips calibration.)
 * **Screen sideways?** The panel is natively portrait (1200x1920). If the firmware framebuffer is portrait,
-  the UI looks rotated. Tap **Rotate** until text reads correctly; the choice is saved. Touch mapping is
+  the UI looks rotated. Open **Settings** and tap **Rotate screen** until text reads correctly, then tap **Save** (v4.1; the old Rotate buttons on the main screen and the touch-test screen were removed). Touch mapping is
   independent of rotation, so buttons stay tappable while the UI is sideways.
-* **Taps land in the wrong place**: *Touch setup -> Calibrate*. If even that is impossible, edit
+* **Taps land in the wrong place**: open **Settings** and tap **Calibrate**. If even that is impossible, edit
   `vtoy_picker.cfg` from Windows/Linux (`swap=1`, `invx=1`, `invy=1`, `rotate=90` ...) or rebuild with the macros.
 * **Nothing reacts to touch**: the header says "No touchscreen found - keyboard only" when the firmware exposes no
   absolute pointer. **Check rEFInd first**: rEFInd's `enable_touch` uses the same protocol. If touch doesn't work
@@ -143,6 +148,11 @@ If the data partition is writable by a firmware driver (e.g. FAT32), normal file
   first) is fine. Remove an explicit `set default` if F6 choices don't stick.
 
 ## Installing (Windows, admin Command Prompt)
+
+Current install steps for this repository are in the root `README.md`.
+Use `scripts/install.ps1` and `scripts/update.ps1`. Those scripts copy
+`vtoy_picker.efi` to `\EFI\tools\vtoy_picker.efi` and do not install rEFInd.
+The notes below are the original development install procedure.
 
 > Editing the BCD is a boot-path change. An earlier boot loop on a machine with two EFI partitions
 > followed copying boot files between those partitions. Even so,
@@ -379,7 +389,7 @@ an auto-boot of the picker, so the countdown below is new and does not duplicate
   **"Auto-boot: <default> in N s"** and a large red **CANCEL** button. The list opens on the default's page.
 * **Any tap anywhere** (or any key) cancels the countdown; the tap is used only to cancel and does not
   press the button under it. After a cancel the picker waits indefinitely until the next reboot.
-  Changing the timer or "Remember my last choice" in settings re-arms the countdown for this boot.
+  Changing the timer or "Remember last boot option" in settings re-arms the countdown for this boot.
 * When the countdown reaches 0 the default is booted **without** the confirmation screen: an image or F6
   entry is written to `VTOY_DEFAULT_IMAGE` exactly as a confirmed tap does (backup, timeout 0), then Ventoy
   starts. If the default is *Start Windows*, Windows Boot Manager is started.
@@ -389,8 +399,8 @@ an auto-boot of the picker, so the countdown below is new and does not duplicate
   that entry the default: its star fills gold and the entry gets a gold frame. The header's third line shows
   "Auto-boot default: ..." (or "Starred default: ..." when the timer is off). Tap the filled star again to
   clear the default.
-* Tapping a star while "Remember my last choice" is on turns that option off, so the star decides.
-* **Remember my last choice** (Boot & display settings): when on, the entry booted last (an image, an F6
+* Tapping a star while "Remember last boot option" is on turns that option off, so the star decides.
+* **Remember last boot option** (Boot & display settings): when on, the entry booted last (an image, an F6
   entry, or Start Windows) is the default. The starred choice is kept and comes back when the option is
   turned off.
 * The green colour still means Ventoy's *current* `VTOY_DEFAULT_IMAGE`; the gold star/frame is the picker's
@@ -462,3 +472,64 @@ Scripts and disks: `test/v4/` (`run.sh`, `KEEP=1` = simulated reboot keeping dis
 | Calibration still works and keeps the v4 keys | pass | 155 |
 | Start Windows button, no-stick screen, Rotate 90 | pass | 152, 153, 154 |
 | Search root `/BootImages` honoured, `.ventoyignore` skipped (serial log) | pass | - |
+
+
+## v4.1: Rotate on Boot & display, saved rotation, Save button
+
+Built 2026-12-24. Previous version (v4) is in `backup_before_v4_1/`.
+
+* **Rotate screen** is on **Settings -> Boot & display**, directly above the resolution list. Each tap turns the UI another 90 degrees clockwise: 0 -> 90 -> 180 -> 270 -> 0. The button shows the current angle.
+* The **Rotate** button on the main screen and **Rotate UI** on the Settings / touch test screen were **removed**. Nothing is stranded: Settings is still on the main screen, and Boot & display is still on the Settings screen, so rotation is always reachable by touch. The Settings button on the main screen was widened into the space the Rotate button used. Calibrate was widened into the space Rotate UI used.
+* Rotation is stored as the existing cfg key **`rotate`** (0, 90, 180 or 270) in `vtoy_picker.cfg` next to the picker (`\EFI\tools\vtoy_picker.cfg` on the Yoga Book). It is applied at startup after the saved resolution and before the first screen is drawn. A missing `rotate` key, or a value other than 0/90/180/270, keeps the compiled default (`ROTATE_UI`, normally 0). Older cfg files therefore behave as before.
+* **Save button.** Boot & display now has **Save** and **Back**. Changes to the countdown, **Remember last boot option**, rotation and resolution are shown immediately (live preview) but are written to `vtoy_picker.cfg` only when **Save** is tapped. While something differs from the saved values, an orange line says **"Unsaved changes - tap Save to keep them, Back to discard"**. After Save it says **"Saved."**
+* **Back**, or Esc, leaves without saving and puts back the saved countdown, remember-last setting, rotation and resolution, including switching the screen back to the resolution that was active when the page was opened. If the saved resolution was unavailable and the picker had fallen back to the firmware mode, discarding returns to that fallback.
+* Starring a default on the main list still saves immediately.
+* The option previously labelled "Remember my last choice" is now labelled **"Remember last boot option"**. The cfg key is still `remember_last`.
+* Touch mapping uses the active resolution and the current rotation together, so taps stay aligned for every combination. Calibration stays in normalized coordinates.
+
+### v4.1 testing (QEMU/OVMF, same setup as v4; screens in `test/v4_1/`)
+
+| Check | Result | Screens |
+|---|---|---|
+| Boot & display shows Rotate screen, resolution list, Save and Back; label "Remember last boot option" | pass | 22, 32, 41 |
+| Rotate and main/settings screens no longer have a Rotate button | pass | 20, 21, 46 |
+| Timer, remember-last and rotation previewed; cfg unchanged until Save; unsaved indicator shown | pass | 23, 27 |
+| Resolution preview 1920x1080 while rotated 90; cfg unchanged | pass | 25, 28 |
+| Back discards preview and restores saved rotation and resolution | pass | 26, 36 |
+| Esc discards an unsaved rotation and restores 270 | pass | 45 |
+| Save writes rotate=90, autoboot=10, remember_last=1, mode 1920x1080 | pass | 29 |
+| Simulated reboot keeps rotation 90 and 1920x1080; Settings tap lands correctly | pass | 30, 31 |
+| Rotation 180 and 270 at 1920x1080, taps land on the intended control | pass | 33, 34 |
+| Rotation 270 with 1280x800 preview, tap lands | pass | 35 |
+| Saved rotation 270 plus invalid saved mode 1234x999 falls back to 1280x800; preview then Back returns to that fallback and keeps the saved invalid values | pass | 37, 41, 42, 43 |
+| Cfg with no `rotate` key starts at 0 degrees | pass | 46 |
+| Star on the main list still saves immediately | pass | 47 |
+
+## v4.2: one Settings screen
+
+Built 2026-12-24. Previous version (v4.1) is in `backup_before_v4_2/`.
+
+* The separate **Boot & display** page is gone. **Settings** now holds the auto-boot countdown, **Remember last boot option**, **Rotate screen**, the resolution list, **Calibrate**, **Debug**, **Undo changes**, **Save** and **Back**.
+* The title is **Settings**. The large "tap anywhere" touch-test area is removed, and that space is used by the merged options.
+* **Debug** still exists. When it is on, a small status line under the title shows the GOP size, rotation, touch flags, and the last tap as `raw x,y -> x,y`. If that line does not fit (portrait), the raw coordinates go on a second line. The red tap marker is drawn on top of the buttons. When Debug is off, neither the readout nor the marker is shown.
+* **Undo changes** restores every unsaved edit on this screen, including a calibration done since the screen was opened. It is not the same as **Back**: Undo stays on Settings. **Back** (or Esc) discards unsaved edits and returns to the main list.
+* **Save** writes the countdown, Remember last boot option, rotation, resolution, Debug, and calibration together. Calibration is previewed immediately but, like the other settings, is written only by **Save**. Starring a default on the main list still saves immediately.
+* The selected timer and the selected resolution use one style: green. The yellow outline is only the keyboard focus ring. It is hidden until an arrow key or Tab is used, and a tap hides it again, so it is not mistaken for the selected value.
+* The firmware mode whose size matches the mode that was active when the picker started is shown once, labelled **WxH (native)** (for example **1920x1200 (native)**). The separate "Default WxH" button and the duplicate of that same size are not both shown. Choosing the native button stores `mode_w=0` and `mode_h=0`, meaning the firmware's own mode.
+* When the firmware offers only a few modes (9 or fewer choices after that duplicate is removed), the resolution buttons use 3 columns so labels such as **1920x1200 (native)** stay readable. On the Yoga Book the firmware listed Default 1920x1200, 640x480, 768x1024, 800x600, 1024x768, 1200x1920 and 1920x1200. After removing the duplicate, that is 6 buttons, which fit on one page.
+* **1200x1920 and Rotate.** The Yoga Book panel is natively portrait, and the firmware can offer **1200x1920** as its own GOP mode. That changes the framebuffer size. **Rotate screen** turns the UI inside the current framebuffer. They are not the same thing. If the firmware presents 1200x1920 already upright, Rotate can stay at 0. If that portrait mode is shown sideways on the panel, Rotate is still needed. Rotate is kept for that case and for rotating a landscape mode. QEMU was started with a 1200x1920 framebuffer: taps on Settings landed on the intended buttons, and switching to 1920x1200 and back kept the mapping aligned.
+
+### v4.2 testing (QEMU/OVMF; screens in `test/v4_2/`)
+
+| Check | Result | Screens |
+|---|---|---|
+| Landscape 1920x1200 Settings: title Settings, no touch-test area, merged options, one Save and Back | pass | 32, 44, 48 |
+| Selected timer is green; no yellow focus ring until keyboard navigation; a tap hides the ring again | pass | 32, 48, 49 |
+| Native resolution shown once as "1920x1200 (native)" | pass | 32, 48 |
+| Portrait by Rotate 90: labels readable, including "1920x1200 (native)" | pass | 33 |
+| Debug on in portrait: status wraps so raw coordinates stay visible; tap marker overlaid | pass | 34, 38 |
+| Firmware-native 1200x1920, rotate 0: Settings tap and 10 s tap land correctly | pass | 36, 37, 38 |
+| Switch 1200x1920 to 1920x1200; Undo changes restores 1200x1920 and the saved timer | pass | 39, 40 |
+| Save 1920x1200; simulated reboot from a 1200x1920 firmware mode applies saved 1920x1200 | pass | 42, 43 |
+| Back discards an unsaved timer change; cfg stays autoboot=0, mode 1920x1200 | pass | 46, 47 |
+| Earlier in this v4.2 pass: portrait rotation 90 saved, reboot kept it, Settings tap landed; preview 1920x1080 then Back restored 1920x1200 | pass | 16, 17, 18, 21, 22 |
