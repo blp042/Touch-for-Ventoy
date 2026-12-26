@@ -35,7 +35,7 @@ test/ventoy_stub.so: test/ventoy_stub.o src/util.o
 
 %.efi: %.so
 	$(OBJCOPY) -j .text -j .sdata -j .data -j .rodata -j .dynamic -j .dynsym -j .rel \
-	           -j .rela -j .rel.* -j .rela.* -j .reloc --target pei-x86-64 --subsystem=10 $< $@
+	           -j .rela -j .rel.* -j .rela.* -j .reloc --output-target pei-x86-64 --subsystem=10 $< $@
 
 test-stub: test/ventoy_stub.efi
 
