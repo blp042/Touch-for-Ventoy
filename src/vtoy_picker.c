@@ -181,12 +181,6 @@ static VOID DrawText(INTN x, INTN y, const CHAR16 *s, UINTN sc, UINT32 c, INTN m
 
 static UINTN TextW(const CHAR16 *s, UINTN sc) { return StrLen(s) * 8 * sc; }
 
-static VOID DrawTextCentered(INTN x, INTN y, INTN w, INTN h, const CHAR16 *s, UINTN sc, UINT32 c)
-{
-    INTN tw = TextW(s, sc); if (tw > w - 16) tw = w - 16;
-    DrawText(x + (w - tw) / 2, y + (h - 16 * (INTN)sc) / 2, s, sc, c, w - 16, FALSE);
-}
-
 static VOID Crosshair(INTN x, INTN y)
 {
     Fill(x - 40, y - 2, 80, 5, C_CROSS);

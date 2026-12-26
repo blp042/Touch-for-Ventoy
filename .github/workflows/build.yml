@@ -1,0 +1,137 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gnu-efi
+
+      - name: Build
+        run: make CC=gcc
+
+      - name: Confirm EFI binary
+        run: |
+          test -f vtoy_picker.efi
+          file vtoy_picker.efi
+          sha256sum vtoy_picker.efi
+
+      - name: Upload vtoy_picker.efi
+        uses: actions/upload-artifact@v4
+        with:
+          name: vtoy_picker.efi
+          path: vtoy_picker.efi
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download EFI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: vtoy_picker.efi
+
+      - name: Package release assets
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y zip
+          tag="${GITHUB_REF_NAME}"
+          stage="touch-for-ventoy-${tag}"
+          mkdir -p "$stage"
+          cp vtoy_picker.efi "$stage/"
+          cp scripts/install.ps1 scripts/update.ps1 scripts/recon.ps1 "$stage/"
+          (
+            cd "$stage"
+            sha256sum vtoy_picker.efi install.ps1 update.ps1 recon.ps1 > SHA256SUMS.txt
+          )
+          cp "$stage/SHA256SUMS.txt" SHA256SUMS.txt
+          zip -r "${stage}.zip" "$stage"
+          sha256sum vtoy_picker.efi "${stage}.zip" SHA256SUMS.txt
+
+      - name: Write release notes
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#v}"
+          python3 - "$ver" "$tag" <<'PY'
+          import pathlib, sys
+          ver, tag = sys.argv[1], sys.argv[2]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          sections = []
+          current = []
+          for line in text.splitlines(keepends=True):
+              if line.startswith("## "):
+                  if current:
+                      sections.append("".join(current))
+                  current = [line]
+              elif current:
+                  current.append(line)
+          if current:
+              sections.append("".join(current))
+
+          body = None
+          # Prefer an exact vX.Y.Z heading, then a vX.Y heading for vX.Y.0 tags.
+          for section in sections:
+              head = section.splitlines()[0]
+              if f"v{ver}" in head or f"## {ver}" in head:
+                  body = section.strip()
+                  break
+          if body is None and ver.endswith(".0"):
+              short = ver[:-2]
+              for section in sections:
+                  head = section.splitlines()[0]
+                  if f"v{short}" in head and f"v{short}." not in head:
+                      body = section.strip()
+                      break
+          if not body:
+              body = (
+                  f"Release {tag}.\n\n"
+                  "See [CHANGELOG.md](https://github.com/"
+                  + "${{ github.repository }}"
+                  + "/blob/"
+                  + tag
+                  + "/CHANGELOG.md)."
+              )
+          else:
+              body += (
+                  "\n\nBuilt by GitHub Actions from the tagged source. "
+                  "Verify downloads with SHA256SUMS.txt.\n"
+              )
+          pathlib.Path("RELEASE_NOTES.md").write_text(body + "\n", encoding="utf-8")
+          print(body)
+          PY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: |
+            vtoy_picker.efi
+            SHA256SUMS.txt
+            touch-for-ventoy-${{ github.ref_name }}.zip
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -9,6 +9,23 @@ On those machines the firmware can still report the main touchscreen through
 `EFI_ABSOLUTE_POINTER_PROTOCOL`. The picker uses that to choose what Ventoy
 should boot, then starts Ventoy.
 
+## Quick start (no compiling)
+
+1. Open the [latest release](https://github.com/blp042/Touch-for-Ventoy/releases/latest)
+   and download `touch-for-ventoy-<tag>.zip`.
+2. Unzip it. The zip contains `vtoy_picker.efi` and `install.ps1`, `update.ps1`,
+   and `recon.ps1`.
+3. In an elevated PowerShell, change to the unzipped folder and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -WhatIf
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+Every release is built by GitHub Actions from the tagged source. Check the
+download with the release `SHA256SUMS.txt` file. Secure Boot must be off,
+because the binary is unsigned.
+
 ## Features
 
 - Touch list of Ventoy images (`.iso`, `.wim`, `.img`, `.vhd`, `.vhdx`, `.efi`)
@@ -131,13 +148,49 @@ make CC=gcc CFLAGS_EXTRA='-DROTATE_UI=90 -DTOUCH_DEBUG=1'
 `make clean` removes object files, `vtoy_picker.so`, and `vtoy_picker.efi`.
 `.gitignore` keeps `*.o`, `*.so`, and `*.efi` out of the git tree.
 
+### Building on Windows
+
+Use WSL:
+
+```powershell
+wsl --install
+```
+
+Then inside Ubuntu on WSL:
+
+```bash
+sudo apt install build-essential gnu-efi git
+git clone https://github.com/blp042/Touch-for-Ventoy.git
+cd Touch-for-Ventoy
+make CC=gcc
+```
+
+The built `vtoy_picker.efi` is reachable from Windows at
+`\\wsl$\Ubuntu\home\<user>\Touch-for-Ventoy\vtoy_picker.efi`, or build inside
+`/mnt/c/...` if the clone lives on a Windows drive.
+
+### Building from a live USB
+
+Boot a stock Ubuntu live ISO through Ventoy, then:
+
+```bash
+sudo apt install build-essential gnu-efi git
+git clone https://github.com/blp042/Touch-for-Ventoy.git
+cd Touch-for-Ventoy
+make CC=gcc
+```
+
+Copy the resulting `vtoy_picker.efi` to the Windows install folder, or run
+the install scripts after copying them next to the binary.
+
 ## Install, update, and rollback
 
 The PowerShell helpers live in `scripts/`. Run them from an elevated
 PowerShell. They stop on unexpected conditions and do not reboot.
 
-Build the picker first, or place a `vtoy_picker.efi` next to the script.
-The scripts look for that file beside themselves, or take `-EfiPath`.
+A release zip already places `vtoy_picker.efi` next to the scripts. If you
+built the picker yourself, put `vtoy_picker.efi` next to the script or pass
+`-EfiPath`.
 
 `scripts/recon.ps1` is a read-only diagnostic: Secure Boot, disks, BCD,
 Ventoy stick contents, and the EFI system partition.
