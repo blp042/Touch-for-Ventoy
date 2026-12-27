@@ -30,23 +30,42 @@ because the binary is unsigned.
 
 - Touch list of Ventoy images (`.iso`, `.wim`, `.img`, `.vhd`, `.vhdx`, `.efi`)
 - Touch list of Ventoy F6 menu entries from `\ventoy\ventoy_grub.cfg`
-- **Start Windows** button, which launches Windows Boot Manager
+- **Start Windows** button, which launches Windows Boot Manager. It is hidden
+  when `bootmgfw.efi` is not found
+- **Rescan for Ventoy** when the stick was not found at startup
+- Version label beside the title, currently `v4.3.3`
 - One **Settings** screen for auto-boot, remember-last, rotation, resolution,
   calibration, and debug
-- Auto-boot timer: Off / 3 / 5 / 10 / 20 / 30 seconds, with a **Cancel** button
+- Auto-boot timer: Off / 3 / 5 / 10 / 20 / 30 seconds. The hint says
+  **any tap or key cancels**. The countdown runs at most once per boot, and
+  it is skipped if the Ventoy stick was missing at startup
 - Default star on each entry, and **Remember last boot option**
 - **Rotate screen** and a resolution list; the firmware's startup mode is shown
   once as `WxH (native)`
-- **Calibrate**, **Debug**, **Undo changes**, **Save**, and **Back**
+- **Calibrate**, **Debug**, **Undo changes**, **Save**, and **Back**.
+  **Save** writes the settings and returns to the main screen
 - Image scan that honors `VTOY_DEFAULT_SEARCH_ROOT` (and `.ventoyignore` /
   `VTOY_MAX_SEARCH_LEVEL`)
 
 On first run the picker asks for a 3-tap calibration, then opens Settings.
 Calibration and the other Settings values are written only when you tap **Save**.
 **Back** or Esc discards unsaved changes. The debug readout and tap marker appear
-only when Debug is on. Selected timer and resolution buttons are green. The
-yellow focus ring appears only after keyboard navigation (arrows or Tab) and
-hides again on a tap.
+only when Debug is on. With Debug on, key events are also written to
+`vtoy_picker_keys.log` next to the picker. Selected timer and resolution buttons
+are green. The yellow focus ring appears only after keyboard navigation (arrows
+or Tab) and hides again on a tap.
+
+### Changes from v4.3 to v4.3.3
+
+| Version | Change |
+|---|---|
+| v4.3 | **Rescan for Ventoy** button on the "Ventoy stick not found" screen |
+| v4.3 | **Start Windows** hidden when no Windows Boot Manager is found |
+| v4.3.1 | Version shown in the main screen header, beside the name |
+| v4.3.1 | Any key cancels the auto-boot countdown |
+| v4.3.2 | **Save** in Settings saves and returns to the main screen |
+| v4.3.2 | The auto-boot countdown runs at most once per boot |
+| v4.3.3 | The key log file is written only when Debug is on |
 
 Keyboard input still works as a fallback (arrows, Enter, Esc).
 
@@ -78,7 +97,8 @@ The picker works with Ventoy. After you confirm an image or an F6 entry
 
 **Ventoy as-is** starts Ventoy without changing `ventoy.json`.
 **Start Windows** starts `\EFI\Microsoft\Boot\bootmgfw.efi` and does not touch
-the Ventoy stick.
+the Ventoy stick. The button is shown only when that Windows Boot Manager file
+is found.
 
 On x64 UEFI, Ventoy prefers a `control_uefi` section when that section exists.
 The picker edits the section Ventoy will actually use.
@@ -137,7 +157,9 @@ sudo apt install build-essential gnu-efi
 make CC=gcc
 ```
 
-That produces `vtoy_picker.efi` in the repository root. GNU make defaults `CC`
+That produces `vtoy_picker.efi` in the repository root. The default version
+string is `4.3.3`; override it with `make CC=gcc VERSION=4.3.3`. A leading
+`v` is dropped when the version is shown. GNU make defaults `CC`
 to `cc`; use `CC=gcc` when `cc` is Clang, because the Makefile uses GCC EFI
 flags. Optional compile-time defaults:
 
@@ -265,6 +287,134 @@ the exported BCD back onto the internal ESP and, if needed, add a firmware
 entry for `\EFI\Microsoft\Boot\bootmgfw.efi`. The longer recovery notes are in
 `docs/DEVELOPER_NOTES.md`.
 
+## Installing from Linux (or a Linux live USB)
+
+These steps add **Touch for Ventoy** to a PC that runs Linux, or to a PC with no operating system. You need:
+
+* the release file `vtoy_picker.efi`
+* UEFI firmware (not legacy BIOS)
+* **Secure Boot turned off** in the firmware setup, because the picker is not signed for Secure Boot
+
+Ventoy itself can stay on its USB stick. The picker is installed on the computer's EFI System Partition (ESP), not on the stick.
+
+### 1. Get a Linux terminal
+
+* **Linux PC:** open a terminal.
+* **PC with no OS (or Windows only):** boot a Linux live USB, for example an Ubuntu desktop ISO. You can put that ISO on a Ventoy stick and start it from the Ventoy menu. Choose "Try Ubuntu" so nothing is installed. Open a terminal.
+
+If `efibootmgr` is missing on the live system, install it while online: `sudo apt update && sudo apt install efibootmgr`.
+
+Check that the PC booted in UEFI mode. This directory exists only in UEFI mode:
+
+```
+ls /sys/firmware/efi
+```
+
+### 2. Find the EFI System Partition
+
+```
+lsblk -o NAME,FSTYPE,PARTTYPE,MOUNTPOINT
+```
+
+The ESP is the small partition (usually 100 MB to 1 GB) with `FSTYPE` `vfat`. Its `PARTTYPE` is `c12a7328-f81f-11d2-ba4b-00a0c93ec93b`, the EFI System partition type. On an installed Linux it is usually mounted at `/boot/efi` (sometimes `/efi` or `/boot`).
+
+Write down its name:
+
+* SATA, USB or eMMC disks: `/dev/sda1` means disk `/dev/sda`, partition `1`.
+* NVMe disks: `/dev/nvme0n1p1` means disk `/dev/nvme0n1`, partition `1`.
+
+In the commands below, `/dev/X` is the disk and `N` is the partition number. For `/dev/nvme0n1p1`, `/dev/X` is `/dev/nvme0n1` and `N` is `1`.
+
+If the ESP is not mounted yet (typical on a live USB), mount it:
+
+```
+sudo mkdir -p /mnt/esp
+sudo mount /dev/nvme0n1p1 /mnt/esp
+```
+
+Use your ESP's name instead of `/dev/nvme0n1p1`. Below, `<esp>` is where the ESP is mounted: `/boot/efi` on an installed Linux, or `/mnt/esp` if you mounted it yourself.
+
+### 3. Copy the picker
+
+```
+sudo mkdir -p <esp>/EFI/tools
+sudo cp vtoy_picker.efi <esp>/EFI/tools/vtoy_picker.efi
+```
+
+Run the copy from the folder that contains the downloaded `vtoy_picker.efi`.
+
+Optional: if the Ventoy stick uses exFAT and the firmware cannot read exFAT, also copy `exfat_x64.efi` to `<esp>/EFI/tools/drivers/exfat_x64.efi` (create that folder with `sudo mkdir -p <esp>/EFI/tools/drivers`). The picker loads drivers from that folder when it cannot find Ventoy.
+
+Check the copy:
+
+```
+ls -l <esp>/EFI/tools
+```
+
+### 4. Add the firmware boot entry
+
+Example for an ESP at `/dev/nvme0n1p1`:
+
+```
+sudo efibootmgr --create --disk /dev/nvme0n1 --part 1 --loader '\EFI\tools\vtoy_picker.efi' --label 'Touch for Ventoy'
+```
+
+Example for an ESP at `/dev/sda1`:
+
+```
+sudo efibootmgr --create --disk /dev/sda --part 1 --loader '\EFI\tools\vtoy_picker.efi' --label 'Touch for Ventoy'
+```
+
+The single quotes keep the backslashes. Then list the entries:
+
+```
+efibootmgr
+```
+
+The output looks like `Boot0003* Touch for Ventoy`. `efibootmgr --create` normally puts the new entry first in the boot order, so the picker starts on the next boot.
+
+### 5. Boot order (optional)
+
+To choose the order yourself, list the entries and pass the numbers in the order you want. For example, to start the picker (`0003`) before Linux (`0001`) and Windows (`0000`):
+
+```
+sudo efibootmgr -o 0003,0001,0000
+```
+
+You can also leave the boot order alone and pick **Touch for Ventoy** from the firmware boot menu (often F12, F11, F10 or Esc, depending on the PC).
+
+If you mounted the ESP yourself, unmount it:
+
+```
+sudo umount <esp>
+```
+
+Reboot with the Ventoy stick plugged in. The picker lists the images on the stick.
+
+**Start Windows** is shown only when Windows Boot Manager (`\EFI\Microsoft\Boot\bootmgfw.efi`) is found. On a PC without Windows the button is hidden, and Restart and Power off are still available.
+
+### Settings
+
+The picker creates `\EFI\tools\vtoy_picker.cfg` on the ESP when you change something in **Settings** and tap **Save** (or star a default). You do not need to create it.
+
+### Uninstall
+
+Find the entry number:
+
+```
+efibootmgr
+```
+
+Delete the entry (replace `0003` with your number) and remove the file:
+
+```
+sudo efibootmgr -b 0003 -B
+sudo rm <esp>/EFI/tools/vtoy_picker.efi
+sudo rm -f <esp>/EFI/tools/vtoy_picker.cfg
+```
+
+If `\EFI\tools` also holds the optional driver folder and nothing else uses it, you can remove that folder too: `sudo rm -r <esp>/EFI/tools/drivers`.
+
 ## Repository layout
 
 | Path | Contents |
@@ -274,9 +424,18 @@ entry for `\EFI\Microsoft\Boot\bootmgfw.efi`. The longer recovery notes are in
 | `docs/DEVELOPER_NOTES.md` | Detailed original notes, testing, and recovery |
 | `docs/README-exfat.txt` | Optional EfiFs exFAT driver notes |
 | `Makefile` | gnu-efi build |
-| `CHANGELOG.md` | v4, v4.1, and v4.2 changes |
+| `CHANGELOG.md` | v4 through v4.3.3 changes |
 | `NOTICE` | Third-party credits |
 | `LICENSE` | MIT license for this project's own sources |
+
+## Credits
+
+Touch for Ventoy was designed, directed and tested by Bryan Phillips ([@blp042](https://github.com/blp042)) on a
+Lenovo Yoga Book. He decided what it should do and how it should look, and tested every version on real hardware.
+The code, scripts and docs were written by Grok Bot, an AI assistant, working under his direction.
+
+Thanks to the [Ventoy](https://www.ventoy.net) and [rEFInd](https://www.rodsbooks.com/refind/) projects, and to
+efifs for the exFAT driver.
 
 ## License and credits
 

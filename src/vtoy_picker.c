@@ -23,6 +23,12 @@
 #include "picker.h"
 #include "font8x16.h"
 
+/* v4.3.1: version shown on the main screen. Defined here unless the Makefile
+ * (VERSION=...) or a CI build passes -DPICKER_VERSION=L"..." on the command line. */
+#ifndef PICKER_VERSION
+#define PICKER_VERSION L"4.3.3"
+#endif
+
 /* ======================= compile-time configuration ======================= */
 /* Defaults; everything here except MAX_* can be overridden at runtime by
  * vtoy_picker.cfg next to the .efi (written by the calibration wizard).      */
@@ -234,6 +240,8 @@ static VOID Present(VOID)
 }
 
 /* ============================= config file ================================ */
+static VOID KeyLogFlush(VOID);   /* v4.3.1, defined with the input code */
+
 static EFI_FILE_HANDLE SelfRoot(VOID)
 {
     EFI_FILE_IO_INTERFACE *fs; EFI_FILE_HANDLE r;
@@ -361,6 +369,7 @@ static EFI_STATUS SaveConfig(VOID)
     FreePool(a); FreePool(dw); FreePool(lw); FreePool(buf); r->Close(r);
     Log(L"save config: %r", st);
     if (!EFI_ERROR(st)) gCfgLoaded = TRUE;
+    KeyLogFlush();   /* v4.3.1 */
     return st;
 }
 
@@ -530,6 +539,111 @@ static VOID MapTouch(EFI_ABSOLUTE_POINTER_PROTOCOL *p, UINT64 rx, UINT64 ry, INT
 static BOOLEAN gBtnSeen[MAX_POINTERS];   /* this pointer has reported ActiveButtons */
 static UINT64  gTicks;
 static UINT64 lastx[MAX_POINTERS], lasty[MAX_POINTERS];
+/* ===================== v4.3.1: key diagnostics ============================ */
+/* Every key event read from SimpleTextInput (ConIn) or SimpleTextInputEx is
+ * kept in memory and written later to vtoy_picker_keys.log next to the cfg on
+ * the picker's own volume. Nothing is written to disk while the auto-boot
+ * countdown runs; the buffer is flushed when the countdown is cancelled or
+ * ends and when the user leaves the picker (boot, restart, power off, settings
+ * save). Outside the countdown, pending keys are written once no input has
+ * arrived for a moment. A failed write is ignored and never affects booting.
+ * The file is appended to and kept at about 8 KB (oldest whole lines dropped). */
+#define KEYLOG_CAP    8192
+#define KEYLOG_MAXREC 96
+typedef struct { UINT32 seq; UINT16 scan; CHAR16 ch; UINT32 shift; UINT8 toggle; BOOLEAN ex; } KEYREC;
+static KEYREC  gKeyRec[KEYLOG_MAXREC];
+static UINTN   gKeyNRec = 0;
+static UINT32  gKeySeq = 0;
+static BOOLEAN gKeySeqLoaded = FALSE;
+static EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *gConInEx = NULL;
+
+static BOOLEAN gCdArmed = FALSE;   /* defined with the auto-boot code below */
+
+static VOID KeyLogInit(VOID)
+{
+    EFI_GUID g = EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL_GUID;
+    gConInEx = NULL;
+    if (ST->ConsoleInHandle &&
+        !EFI_ERROR(BS->HandleProtocol(ST->ConsoleInHandle, &g, (VOID **)&gConInEx)) && gConInEx)
+        Log(L"SimpleTextInputEx on ConsoleInHandle: yes");
+    else if (!EFI_ERROR(BS->LocateProtocol(&g, NULL, (VOID **)&gConInEx)) && gConInEx)
+        Log(L"SimpleTextInputEx found via LocateProtocol");
+    else { gConInEx = NULL; Log(L"SimpleTextInputEx not available"); }
+}
+
+static VOID KeyLogAdd(UINT16 scan, CHAR16 ch, BOOLEAN ex, UINT32 shift, UINT8 toggle)
+{
+    if (gKeyNRec >= KEYLOG_MAXREC) {          /* full: drop the oldest record */
+        CopyMem(gKeyRec, gKeyRec + 1, (KEYLOG_MAXREC - 1) * sizeof(KEYREC));
+        gKeyNRec = KEYLOG_MAXREC - 1;
+    }
+    KEYREC *k = &gKeyRec[gKeyNRec++];
+    k->seq = ++gKeySeq; k->scan = scan; k->ch = ch; k->ex = ex; k->shift = shift; k->toggle = toggle;
+    if (ex) Log(L"key #%d Ex scan=0x%04x unicode=0x%04x shift=0x%08x toggle=0x%02x", gKeySeq, scan, ch, shift, toggle);
+    else    Log(L"key #%d ConIn scan=0x%04x unicode=0x%04x", gKeySeq, scan, ch);
+}
+
+static UINTN KeyLogFormat(CHAR8 *out, UINTN cap, UINT32 seq, const KEYREC *k)
+{
+    CHAR16 w[120];
+    if (k->ex) SPrint(w, sizeof(w), L"#%d Ex scan=0x%04x unicode=0x%04x shift=0x%08x toggle=0x%02x\n",
+                      seq, k->scan, k->ch, k->shift, k->toggle);
+    else       SPrint(w, sizeof(w), L"#%d ConIn scan=0x%04x unicode=0x%04x\n", seq, k->scan, k->ch);
+    UINTN n = 0;
+    while (w[n] && n < cap) { out[n] = (CHAR8)(w[n] < 128 ? w[n] : '?'); n++; }
+    return n;
+}
+
+static VOID KeyLogFlush(VOID)
+{
+    if (!gKeyNRec) return;
+    /* v4.3.3: the key log file is written only when Debug is on. The serial
+     * log lines are kept either way. */
+    if (!gCfg.debug) { gKeyNRec = 0; return; }
+    EFI_FILE_HANDLE r = SelfRoot();
+    if (!r) return;                       /* keep the records; try again later */
+    CHAR16 p[300];
+    CfgPath(p, sizeof(p), L"vtoy_picker_keys.log");
+    CHAR8 *old = NULL; UINTN oldLen = 0;
+    if (EFI_ERROR(ReadWholeFile(r, p, &old, &oldLen))) { old = NULL; oldLen = 0; }
+    UINT32 base = 0;
+    if (!gKeySeqLoaded) {
+        /* first flush of this boot: continue the numbering of the existing file */
+        UINTN i = 0;
+        while (old && i < oldLen) {
+            if ((i == 0 || old[i - 1] == '\n') && old[i] == '#') {
+                UINT32 v = 0; UINTN j = i + 1;
+                while (j < oldLen && old[j] >= '0' && old[j] <= '9') { v = v * 10 + (UINT32)(old[j] - '0'); j++; }
+                if (j > i + 1) base = v;
+            }
+            i++;
+        }
+        gKeySeqLoaded = TRUE;
+    }
+    UINTN cap = oldLen + gKeyNRec * 120 + 4;
+    CHAR8 *buf = AllocatePool(cap);
+    if (buf) {
+        UINTN o = 0;
+        if (oldLen) { CopyMem(buf, old, oldLen); o = oldLen; }
+        if (o && buf[o - 1] != '\n') { buf[o++] = '\r'; buf[o++] = '\n'; }
+        for (UINTN i = 0; i < gKeyNRec; i++)
+            o += KeyLogFormat(buf + o, 120, gKeyRec[i].seq + base, &gKeyRec[i]);
+        gKeySeq += base;
+        UINTN start = 0;
+        if (o > KEYLOG_CAP) {
+            start = o - KEYLOG_CAP;
+            while (start < o && buf[start - 1] != '\n') start++;   /* keep whole lines */
+        }
+        EFI_STATUS st = WriteWholeFile(r, p, buf + start, o - start);
+        if (EFI_ERROR(st)) Log(L"key log write failed: %r (ignored)", st);
+        else Log(L"key log: wrote %d record(s), file %d bytes", gKeyNRec, o - start);
+        FreePool(buf);
+        gKeyNRec = 0;
+    }
+    if (old) FreePool(old);
+    r->Close(r);
+}
+
 static EV_TYPE WaitInput(EVENT *ev, UINTN timeout_ms)
 {
     static BOOLEAN down[MAX_POINTERS];
@@ -537,10 +651,11 @@ static EV_TYPE WaitInput(EVENT *ev, UINTN timeout_ms)
     static UINTN  quiet[MAX_POINTERS];
     static UINTN  suppress = 0;     /* ms left in which other devices' reports are ignored */
     static UINTN  nlog = 0;
-    EFI_EVENT evs[MAX_POINTERS + 2];
+    EFI_EVENT evs[MAX_POINTERS + 3];
     UINTN nev = 0, waited = 0;
     evs[nev++] = gTimer;
     if (ST->ConIn) evs[nev++] = ST->ConIn->WaitForKey;
+    if (gConInEx && gConInEx->WaitForKeyEx) evs[nev++] = gConInEx->WaitForKeyEx;   /* v4.3.1 */
     for (UINTN i = 0; i < gNPtr; i++) if (gPtr[i]->WaitForInput) evs[nev++] = gPtr[i]->WaitForInput;
 
     ZeroMem(ev, sizeof(*ev));
@@ -550,7 +665,20 @@ static EV_TYPE WaitInput(EVENT *ev, UINTN timeout_ms)
         if (idx == 0) { gTicks++; waited += TICK_MS; if (suppress) suppress = suppress > TICK_MS ? suppress - TICK_MS : 0; }
         BOOLEAN tick = (idx == 0);
 
+        /* v4.3.1: SimpleTextInputEx first (it reports keys that ConIn does not, such as
+         * vendor scan codes), then ConIn. Both are polled on every wake-up, including
+         * the 20 ms timer tick, so touch handling is not delayed. */
+        if (gConInEx) {
+            EFI_KEY_DATA kd;
+            ZeroMem(&kd, sizeof(kd));
+            if (!EFI_ERROR(gConInEx->ReadKeyStrokeEx(gConInEx, &kd))) {
+                ev->key = kd.Key;
+                KeyLogAdd(kd.Key.ScanCode, kd.Key.UnicodeChar, TRUE, kd.KeyState.KeyShiftState, kd.KeyState.KeyToggleState);
+                ev->type = EV_KEY; return EV_KEY;
+            }
+        }
         if (ST->ConIn && !EFI_ERROR(ST->ConIn->ReadKeyStroke(ST->ConIn, &ev->key))) {
+            KeyLogAdd(ev->key.ScanCode, ev->key.UnicodeChar, FALSE, 0, 0);
             ev->type = EV_KEY; return EV_KEY;
         }
         for (UINTN i = 0; i < gNPtr; i++) {
@@ -605,7 +733,10 @@ static EV_TYPE WaitInput(EVENT *ev, UINTN timeout_ms)
             Log(L"tap raw=(%ld,%ld) -> logical (%d,%d)", ev->rawx, ev->rawy, ev->x, ev->y);
             return EV_TAP;
         }
-        if (timeout_ms && waited >= timeout_ms) { ev->type = EV_NONE; return EV_NONE; }
+        if (timeout_ms && waited >= timeout_ms) {
+            if (!gCdArmed) KeyLogFlush();   /* v4.3.1: idle moment, countdown not running */
+            ev->type = EV_NONE; return EV_NONE;
+        }
     }
 }
 
@@ -858,8 +989,10 @@ static BOOLEAN Calibrate(VOID)
     return TRUE;
 }
 
-static BOOLEAN gCdArmed = FALSE;
 static BOOLEAN gCdDone = FALSE;
+/* v4.3.2: the auto-boot countdown runs at most once per boot. Set when it first
+ * starts or when the first chance to start it is skipped; never cleared. */
+static BOOLEAN gCountdownUsed = FALSE;
 static VOID UpdateDefNote(VOID);
 static const INTN kTimers[] = { 0, 3, 5, 10, 20, 30 };
 
@@ -963,7 +1096,7 @@ static VOID TouchTest(VOID)
             }
         }
 
-        DrawText(pad, y, L"Auto-boot countdown (boots the starred default; any tap cancels)", ts, C_TEXT, gLW - 2 * pad, FALSE);
+        DrawText(pad, y, L"Auto-boot countdown (boots the starred default; any tap or key cancels)", ts, C_TEXT, gLW - 2 * pad, FALSE);
         y += 16 * ts + pad / 2;
         INTN tw = (gLW - 7 * pad) / 6;
         static CHAR16 *tl[6] = { L"Off", L"3 s", L"5 s", L"10 s", L"20 s", L"30 s" };
@@ -1103,16 +1236,14 @@ static VOID TouchTest(VOID)
         gReportMiss = FALSE;
 
         if (r >= ID_TIMER_BASE && r < ID_TIMER_BASE + 6) {
-            gCfg.autoboot = kTimers[r - ID_TIMER_BASE];
-            gCdDone = FALSE; gCdArmed = FALSE;
+            gCfg.autoboot = kTimers[r - ID_TIMER_BASE];   /* v4.3.2: never restarts the countdown */
         } else if (r == ID_ROTATE_BS) {
             gCfg.rotate = (gCfg.rotate + 90) % 360;
             SetupLogical();
             mpage = 0;
             Log(L"rotate set to %d, logical %dx%d", gCfg.rotate, gLW, gLH);
         } else if (r == ID_REMEMBER) {
-            gCfg.remember_last = !gCfg.remember_last;
-            gCdDone = FALSE; gCdArmed = FALSE;
+            gCfg.remember_last = !gCfg.remember_last;     /* v4.3.2: never restarts the countdown */
         } else if (r == ID_MODE_NATIVE || (r >= ID_MODE_BASE && r < ID_MODE_BASE + MAX_MODES)) {
             UINT32 m, w, h;
             if (r == ID_MODE_NATIVE) { m = gNativeMode; w = 0; h = 0; }
@@ -1135,9 +1266,12 @@ static VOID TouchTest(VOID)
             } else {
                 saved = gCfg;
                 entryMode = gGop->Mode->Mode;
-                justSaved = TRUE;
                 Log(L"settings saved: autoboot=%d remember_last=%d rotate=%d mode=%dx%d",
                     gCfg.autoboot, gCfg.remember_last, gCfg.rotate, gCfg.mode_w, gCfg.mode_h);
+                /* v4.3.2: Save closes Settings and returns to the main screen.
+                 * Resolution and rotation changes were already applied when tapped. */
+                gInSettings = FALSE;
+                return;
             }
         } else if (r == ID_SET_BACK || r == -1) {
             if (dirty) {
@@ -1241,8 +1375,11 @@ static VOID ConnectAll(VOID)
 
 /* Load every *.efi in <selfdir>\drivers and <selfdir>\drivers_x64, then
  * reconnect all controllers so new file systems appear. */
+static BOOLEAN gDriversTried = FALSE;   /* v4.3: extra drivers are loaded at most once */
+
 static UINTN LoadDrivers(VOID)
 {
+    gDriversTried = TRUE;
     static const CHAR16 *subs[2] = { L"drivers", L"drivers_x64" };
     EFI_FILE_HANDLE r = SelfRoot(); UINTN loaded = 0;
     if (!r) return 0;
@@ -1512,6 +1649,7 @@ static BOOLEAN IsDefault(ITEM *it) { return gJson.has_default && AStrICmp(it->va
 /* ======================== apply selection & boot ========================== */
 static EFI_STATUS ChainloadVentoy(VOID)
 {
+    KeyLogFlush();   /* v4.3.1 */
     EFI_DEVICE_PATH *dp = FileDevicePath(gEfiH, L"\\EFI\\BOOT\\BOOTX64.EFI");
     EFI_HANDLE ih;
     EFI_STATUS st = BS->LoadImage(FALSE, gImage, dp, NULL, 0, &ih);
@@ -1537,8 +1675,32 @@ static EFI_STATUS ChainloadVentoy(VOID)
 /* Start Windows Boot Manager. Prefer our own volume (the ESP the picker was
  * loaded from, which holds the BCD); otherwise the first other file-system
  * volume that has bootmgfw.efi. Never touches ventoy.json.                 */
+/* v4.3: TRUE if Windows Boot Manager is on our own volume or any other file-system
+ * volume (same search order as StartWindows). Checked at startup and after a rescan. */
+static BOOLEAN gWindowsFound = TRUE;
+static BOOLEAN DetectWindows(VOID)
+{
+    EFI_GUID g = SIMPLE_FILE_SYSTEM_PROTOCOL;
+    EFI_HANDLE *hb = NULL; UINTN n = 0; BOOLEAN found = FALSE;
+    if (gSelfDev) {
+        EFI_FILE_HANDLE r = OpenRoot(gSelfDev);
+        if (r) { found = FileExists(r, WIN_LOADER, NULL); r->Close(r); }
+    }
+    if (!found && !EFI_ERROR(BS->LocateHandleBuffer(ByProtocol, &g, NULL, &n, &hb))) {
+        for (UINTN i = 0; i < n && !found; i++) {
+            EFI_FILE_HANDLE r = OpenRoot(hb[i]); if (!r) continue;
+            if (FileExists(r, WIN_LOADER, NULL)) found = TRUE;
+            r->Close(r);
+        }
+    }
+    if (hb) FreePool(hb);
+    Log(L"Windows Boot Manager (%s): %s", WIN_LOADER, found ? L"found" : L"not found - Start Windows hidden");
+    return found;
+}
+
 static EFI_STATUS StartWindows(VOID)
 {
+    KeyLogFlush();   /* v4.3.1 */
     EFI_GUID g = SIMPLE_FILE_SYSTEM_PROTOCOL;
     EFI_HANDLE *hb = NULL; UINTN n = 0, target_i = 0; EFI_HANDLE target = NULL;
     if (gSelfDev) {
@@ -1674,7 +1836,7 @@ static INTN ResolveDefault(const CHAR8 **val_out)
     const CHAR8 *v = gCfg.remember_last ? gCfg.last : gCfg.def;
     if (val_out) *val_out = v;
     if (!v[0]) return DEF_NONE;
-    if (SameValue(v, DEF_WINDOWS)) return DEF_WIN;
+    if (SameValue(v, DEF_WINDOWS)) return gWindowsFound ? DEF_WIN : DEF_MISSING;   /* v4.3 */
     for (UINTN i = 0; i < gNItems; i++) if (SameValue(gItems[i].value, v)) return (INTN)i;
     return DEF_MISSING;
 }
@@ -1734,7 +1896,7 @@ static VOID ToggleStar(const CHAR8 *v)
     gCfg.remember_last = 0;
     if (EFI_ERROR(SaveConfig())) ErrorBox(L"Save failed", L"Could not write vtoy_picker.cfg next to the picker.");
     UpdateDefNote();
-    if (!gCdDone && gCfg.autoboot > 0) { gCdArmed = TRUE; gCdStart = gTicks; }
+    /* v4.3.2: starring a default never starts a countdown */
 }
 
 /* Draw a 5-point star centred at cx,cy */
@@ -1795,7 +1957,8 @@ static VOID DrawAllBtnsStar(VOID)
 /* ================================ main list =============================== */
 static BOOLEAN gFirstShow = TRUE;   /* keyboard focus starts on the current default */
 enum { ID_PREV = 9000, ID_NEXT = 9001, ID_ASIS = 9002, ID_SETUP = 9003, ID_ROTATE = 9004,
-       ID_WINDOWS = 9006, ID_RESTART = 9007, ID_POWEROFF = 9008 };
+       ID_WINDOWS = 9006, ID_RESTART = 9007, ID_POWEROFF = 9008,
+       ID_RESCAN = 9009 };          /* v4.3: "Rescan for Ventoy" */
 static BOOLEAN gNoVentoy = FALSE;
 
 /* v4: number of list rows on the main screen (must match MainScreen) */
@@ -1804,8 +1967,8 @@ static INTN MainRows(BOOLEAN counting)
     UINTN s = gScale, pad = 6 * s;
     INTN bh = 16 * s + 48; if (bh < 96) bh = 96;
     INTN head = 16 * s + 32 + 32 + 5 * pad;
-    INTN wh = bh + 16;
-    INTN listTop = head + pad, listBot = gLH - 2 * (bh + pad) - (wh + pad) - pad;
+    INTN wh = gWindowsFound ? bh + 16 : 0;   /* v4.3: no Start Windows row when Windows is absent */
+    INTN listTop = head + pad, listBot = gLH - 2 * (bh + pad) - (wh ? wh + pad : 0) - pad;
     if (counting) listTop += bh + pad;
     INTN rows = (listBot - listTop) / (bh + pad); if (rows < 1) rows = 1;
     return rows;
@@ -1816,8 +1979,8 @@ static INTN MainScreen(UINTN *page)
     UINTN s = gScale, pad = 6 * s;
     INTN bh = 16 * s + 48; if (bh < 96) bh = 96;
     INTN head = 16 * s + 32 + 32 + 5 * pad;
-    INTN wh = bh + 16;                                  /* Start Windows row */
-    INTN listTop = head + pad, listBot = gLH - 2 * (bh + pad) - (wh + pad) - pad;
+    INTN wh = gWindowsFound ? bh + 16 : 0;              /* Start Windows row (v4.3: omitted without Windows) */
+    INTN listTop = head + pad, listBot = gLH - 2 * (bh + pad) - (wh ? wh + pad : 0) - pad;
     BOOLEAN counting = gCdArmed;
     INTN cdH = bh;
     if (counting) listTop += cdH + pad;                 /* countdown bar above the list */
@@ -1830,8 +1993,20 @@ static INTN MainScreen(UINTN *page)
     Fill(0, 0, gLW, gLH, C_BG);
     Fill(0, 0, gLW, head, C_HEAD);
     CHAR16 t[300];
-    SPrint(t, sizeof(t), L"Ventoy Touch Picker   page %d/%d", *page + 1, pages);
-    DrawText(pad, pad, t, s, C_TEXT, gLW - 2 * pad, FALSE);
+    /* v4.3.1: version right beside the name. The page indicator keeps its place:
+     * it is drawn separately, starting where "Ventoy Touch Picker   page" began,
+     * or further right if the version text is long. */
+    {
+        const CHAR16 *ver = PICKER_VERSION;
+        if (ver[0] == 'v' || ver[0] == 'V') ver++;          /* accept "4.3.1" or "v4.3.1" */
+        SPrint(t, sizeof(t), L"Ventoy Touch Picker v%s", ver);
+        DrawText(pad, pad, t, s, C_TEXT, gLW - 2 * pad, FALSE);
+        INTN px = pad + (INTN)TextW(L"Ventoy Touch Picker   ", s);
+        INTN after = pad + (INTN)TextW(t, s) + (INTN)TextW(L"  ", s);
+        if (after > px) px = after;
+        SPrint(t, sizeof(t), L"page %d/%d", *page + 1, pages);
+        if (px < gLW - (INTN)pad) DrawText(px, pad, t, s, C_TEXT, gLW - pad - px, FALSE);
+    }
     if (gJson.has_default) {
         CHAR16 *v = Utf8ToUtf16Display(gJson.cur_default, AStrLen(gJson.cur_default));
         SPrint(t, sizeof(t), L"Current default: %s", v); FreePool(v);
@@ -1840,7 +2015,8 @@ static INTN MainScreen(UINTN *page)
     {
         /* v4: third status line shows the auto-boot default (or why there is none) */
         CHAR16 d[300]; d[0] = 0;
-        if (gDefNote[0]) SPrint(d, sizeof(d), L"%s", gDefNote);
+        if (gNoVentoy) { }   /* v4.3: show the "not found" status line instead of the default */
+        else if (gDefNote[0]) SPrint(d, sizeof(d), L"%s", gDefNote);
         else if (def >= 0 || def == DEF_WIN) {
             const CHAR16 *nm = def == DEF_WIN ? L"Start Windows" : gItems[def].label;
             if (gCfg.autoboot > 0)
@@ -1885,12 +2061,23 @@ static INTN MainScreen(UINTN *page)
     if (gNItems == 0) {
         DrawText(pad, listTop, gNoVentoy ? L"Ventoy stick not found." : L"No images or F6 entries found.", s, C_TEXT, gLW - 2 * pad, FALSE);
         DrawText(pad, listTop + 16 * s + pad,
-                 L"Use \"Start Windows\" to boot Windows, or Restart / Power off.",
+                 gNoVentoy ? (gWindowsFound ? L"Plug in the Ventoy stick and tap \"Rescan for Ventoy\", or use \"Start Windows\", Restart / Power off."
+                                            : L"Plug in the Ventoy stick and tap \"Rescan for Ventoy\", or use Restart / Power off.")
+                           : (gWindowsFound ? L"Use \"Start Windows\" to boot Windows, or Restart / Power off."
+                                            : L"Use Restart / Power off."),
                  s > 1 ? s - 1 : 1, C_TEXT_DIM, gLW - 2 * pad, FALSE);
+        if (gNoVentoy) {
+            /* v4.3: large touch button in the empty list area */
+            INTN ty = listTop + 2 * (16 * s + pad) + pad;
+            INTN th = 2 * bh; if (th > listBot - ty - (INTN)pad) th = listBot - ty - (INTN)pad;
+            INTN tw = (gLW - 2 * (INTN)pad) * 3 / 4;
+            if (th >= bh / 2)
+                AddBtn((gLW - tw) / 2, ty, tw, th, ID_RESCAN, L"Rescan for Ventoy", C_BTN_ACT, TRUE, FALSE);
+        }
     }
 
     INTN bw = (gLW - 4 * pad) / 3, y1 = gLH - 2 * (bh + pad), y2 = gLH - bh - pad;
-    {
+    if (gWindowsFound) {
         INTN y = y1 - wh - pad;
         BOOLEAN sd = def == DEF_WIN;
         AddBtn(pad, y, gLW - 2 * pad - starW - pad, wh, ID_WINDOWS, L"Start Windows", C_BTN_DEF, TRUE, FALSE);
@@ -1936,6 +2123,94 @@ static INTN MainScreen(UINTN *page)
     INTN r = RunButtons(counting ? 250 : 0);
     gCancelAnyTap = FALSE;
     return r;
+}
+
+/* ===================== v4.3: Ventoy detection and init ==================== */
+static BOOLEAN gNoAutoBoot = FALSE;   /* v4.3: Ventoy missing at startup -> no auto-boot this session */
+
+/* Find Ventoy; if not found, load the extra drivers (once per session) and look again. */
+static VOID LocateVentoy(VOID)
+{
+    if (FindVentoy()) return;
+    if (gDriversTried) return;
+    UINTN nd = LoadDrivers();
+    Log(L"loaded %d driver(s), rescanning", nd);
+    FindVentoy();
+    if (nd) InitPointers();          /* a driver may have added a pointer device */
+}
+
+/* Open the found Ventoy partitions, build the status line and the item list.
+ * Used at startup and after a successful "Rescan for Ventoy". */
+static VOID InitVentoy(VOID)
+{
+    UINTN nf6 = 0;
+    /* drop anything from an earlier (partial) scan */
+    for (UINTN i = 0; i < gNItems; i++) {
+        if (gItems[i].label) FreePool(gItems[i].label);
+        if (gItems[i].value) FreePool(gItems[i].value);
+    }
+    gNItems = 0;
+    gHidWim = gHidVhd = FALSE;
+    if (gDataRoot) { gDataRoot->Close(gDataRoot); gDataRoot = NULL; }
+
+    gNoVentoy = FALSE;
+    if (!gDataH) {
+        gNoVentoy = TRUE;
+        Log(L"Ventoy data partition not found - showing the not-found screen");
+        SPrint(gStatus, sizeof(gStatus), L"Ventoy stick not found%s%s", gDrvMsg[0] ? L"  |  " : L"", gDrvMsg);
+    } else
+        gDataRoot = OpenRoot(gDataH);
+    if (gNoVentoy) { }
+    else if (!gEfiH) SPrint(gStatus, sizeof(gStatus), L"WARNING: VTOYEFI partition (\\EFI\\BOOT\\BOOTX64.EFI) not found");
+    else SPrint(gStatus, sizeof(gStatus), L"%s%s%s", gDrvMsg, gDrvMsg[0] ? L"  |  " : L"",
+                gNPtr ? L"Touch ready" : L"No touchscreen found - keyboard only");
+
+    if (!gNoVentoy && gDataRoot) {
+        LoadJsonInfo();
+        DetectVentoyPlugins();
+        ParseGrubCfg();
+        nf6 = gNItems;
+        ScanImages();
+        SortFiles(nf6);
+    }
+    Log(L"%d items (%d F6), default '%a'", gNItems, nf6, gJson.cur_default);
+    if (gHidWim || gHidVhd)
+        Log(L"hidden because Ventoy cannot list them without its plugin:%s%s",
+            gHidWim ? L" .wim" : L"", gHidVhd ? L" .vhd/.vhdx" : L"");
+    UpdateDefNote();
+}
+
+/* "Rescan for Ventoy" tapped: ask the firmware to connect every controller (so a
+ * USB stick plugged in after boot gets enumerated), wait a little, look again,
+ * and retry once. Returns TRUE if the Ventoy data partition is now found. */
+static BOOLEAN RescanVentoy(VOID)
+{
+    Log(L"rescan for Ventoy requested");
+    Fill(0, 0, gLW, gLH, C_BG);
+    DrawText(20, 20, L"Looking for Ventoy...", gScale, C_TEXT, gLW - 40, FALSE);
+    Present();
+
+    for (UINTN attempt = 0; attempt < 2 && !gDataH; attempt++) {
+        ConnectAll();
+        BS->Stall(attempt ? 2000000 : 1500000);
+        gDataH = gEfiH = NULL;
+        if (gDataRoot) { gDataRoot->Close(gDataRoot); gDataRoot = NULL; }
+        LocateVentoy();
+        Log(L"rescan attempt %d: data=%x vtoyefi=%x", attempt + 1, gDataH, gEfiH);
+    }
+    gWindowsFound = DetectWindows();   /* v4.3: a rescan connects new devices */
+    if (gDataH) {
+        InitVentoy();
+        gNoAutoBoot = TRUE;          /* the user is present: just show the list */
+        gCdArmed = FALSE; gCdDone = TRUE;
+        gFirstShow = TRUE;
+        Log(L"rescan: Ventoy found");
+        return TRUE;
+    }
+    gNoVentoy = TRUE;
+    SPrint(gStatus, sizeof(gStatus), L"Ventoy stick still not found%s%s", gDrvMsg[0] ? L"  |  " : L"", gDrvMsg);
+    Log(L"rescan: Ventoy stick still not found");
+    return FALSE;
 }
 
 /* =============================== entry point ============================== */
@@ -2026,6 +2301,9 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
     SetupLogical();
     ST->ConOut->EnableCursor(ST->ConOut, FALSE);
     if (ST->ConIn) ST->ConIn->Reset(ST->ConIn, FALSE);
+    KeyLogInit();   /* v4.3.1 */
+    if (gConInEx) gConInEx->Reset(gConInEx, FALSE);
+    Log(L"vtoy_picker version %s", PICKER_VERSION);
     InitPointers();
     Log(L"GOP %dx%d, logical %dx%d, scale %d, %d pointer(s)", gPW, gPH, gLW, gLH, gScale, gNPtr);
 
@@ -2034,36 +2312,12 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
     DrawText(20, 20, L"Looking for Ventoy...", gScale, C_TEXT, gLW - 40, FALSE);
     Present();
 
-    if (!FindVentoy()) {
-        UINTN nd = LoadDrivers();
-        Log(L"loaded %d driver(s), rescanning", nd);
-        FindVentoy();
-        if (nd) InitPointers();          /* a driver may have added a pointer device */
-    }
-    if (!gDataH) {
-        gNoVentoy = TRUE;
-        Log(L"Ventoy data partition not found - showing Start Windows / Restart / Power off only");
-        SPrint(gStatus, sizeof(gStatus), L"Ventoy stick not found%s%s", gDrvMsg[0] ? L"  |  " : L"", gDrvMsg);
-    } else
-    gDataRoot = OpenRoot(gDataH);
-    if (gNoVentoy) { }
-    else if (!gEfiH) SPrint(gStatus, sizeof(gStatus), L"WARNING: VTOYEFI partition (\\EFI\\BOOT\\BOOTX64.EFI) not found");
-    else SPrint(gStatus, sizeof(gStatus), L"%s%s%s", gDrvMsg, gDrvMsg[0] ? L"  |  " : L"",
-                gNPtr ? L"Touch ready" : L"No touchscreen found - keyboard only");
-
-    UINTN nf6 = 0;
-    if (!gNoVentoy) {
-        LoadJsonInfo();
-        DetectVentoyPlugins();
-        ParseGrubCfg();
-        nf6 = gNItems;
-        ScanImages();
-        SortFiles(nf6);
-    }
-    Log(L"%d items (%d F6), default '%a'", gNItems, nf6, gJson.cur_default);
-    if (gHidWim || gHidVhd)
-        Log(L"hidden because Ventoy cannot list them without its plugin:%s%s",
-            gHidWim ? L" .wim" : L"", gHidVhd ? L" .vhd/.vhdx" : L"");
+    LocateVentoy();
+    gWindowsFound = DetectWindows();
+    InitVentoy();
+    /* v4.3: if Ventoy was not found at startup, never auto-boot in this session
+     * (not even to Windows, and not after a later successful rescan). */
+    if (gNoVentoy) { gNoAutoBoot = TRUE; Log(L"Ventoy not found at startup - auto-boot disabled for this session"); }
 
     if (CALIBRATE_ON_FIRST_RUN && !gCfgLoaded && gNPtr) {
         if (Calibrate()) TouchTest();
@@ -2073,10 +2327,9 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
     /* start on the page with the current default */
     for (UINTN i = 0; i < gNItems; i++) if (IsDefault(&gItems[i])) { page = i; break; }
     BOOLEAN first = TRUE;
-    UpdateDefNote();
     for (;;) {
         /* v4: arm the auto-boot countdown when it is enabled and a default exists */
-        if (!gCdDone && !gCdArmed && gCfg.autoboot > 0) {
+        if (!gCountdownUsed && !gNoAutoBoot && !gCdDone && !gCdArmed && gCfg.autoboot > 0) {
             INTN d = ResolveDefault(NULL);
             if (d >= 0 || d == DEF_WIN) {
                 gCdArmed = TRUE; gCdStart = gTicks;
@@ -2084,16 +2337,21 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
                 if (d >= 0) { page = d; first = TRUE; }   /* show the default's page */
             }
         }
+        if (!gCountdownUsed) {   /* v4.3.2: first pass done; the countdown never starts again this boot */
+            gCountdownUsed = TRUE;
+            if (!gCdArmed) Log(L"auto-boot countdown not started on this boot - it will not start later");
+        }
         if (first) {   /* convert item index to page once layout is known */
             page = page / MainRows(gCdArmed); first = FALSE;
         }
         INTN id = MainScreen(&page);
         if (id == ID_TIMEOUT) {
-            if (gCdArmed && (INTN)((gTicks - gCdStart) * TICK_MS / 1000) >= gCfg.autoboot) FireAutoBoot();
+            if (gCdArmed && (INTN)((gTicks - gCdStart) * TICK_MS / 1000) >= gCfg.autoboot) { FireAutoBoot(); KeyLogFlush(); }
             continue;
         }
         if (id == ID_CANCELLED || id == ID_CANCEL) {
             if (gCdArmed) { gCdArmed = FALSE; gCdDone = TRUE; Log(L"auto-boot countdown cancelled"); }
+            KeyLogFlush();   /* v4.3.1 */
             continue;
         }
         if (id == ID_STAR_WIN) { ToggleStar(DEF_WINDOWS); continue; }
@@ -2104,11 +2362,17 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
         }
         if (id == ID_PREV) { if (page) page--; }
         else if (id == ID_NEXT) page++;
+        else if (id == ID_RESCAN) {
+            if (gNoVentoy && RescanVentoy()) {
+                page = 0; first = TRUE;
+                for (UINTN i = 0; i < gNItems; i++) if (IsDefault(&gItems[i])) { page = i; break; }
+            }
+        }
         else if (id == ID_SETUP) TouchTest();
         else if (id == ID_ASIS) { if (gEfiH) { gCdArmed = FALSE; gCdDone = TRUE; ChainloadVentoy(); } }
         else if (id == ID_WINDOWS) { gCdArmed = FALSE; gCdDone = TRUE; BootWindows(); }
-        else if (id == ID_RESTART) { Fill(0, 0, gLW, gLH, 0); Present(); RT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL); }
-        else if (id == ID_POWEROFF) { Fill(0, 0, gLW, gLH, 0); Present(); RT->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL); }
+        else if (id == ID_RESTART) { Fill(0, 0, gLW, gLH, 0); Present(); KeyLogFlush(); RT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL); }
+        else if (id == ID_POWEROFF) { Fill(0, 0, gLW, gLH, 0); Present(); KeyLogFlush(); RT->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL); }
         else if (id == -1) { }   /* Esc: ignored in v3d (no Exit; returning to firmware would dead-end) */
         else if (id >= 0 && id < (INTN)gNItems) {
             gCdArmed = FALSE; gCdDone = TRUE;

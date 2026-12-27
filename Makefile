@@ -3,6 +3,7 @@
 #   make            -> vtoy_picker.efi
 #   make test-stub  -> test/ventoy_stub.efi (fake Ventoy used for QEMU testing)
 #   Options: make CFLAGS_EXTRA='-DROTATE_UI=90 -DSWAP_TOUCH_AXES=1 -DTOUCH_DEBUG=1'
+#   Version: make VERSION=4.3.3   (shown as "v4.3.3" beside the name; default 4.3.3)
 
 ARCH       := x86_64
 EFIINC     ?= /usr/include/efi
@@ -15,7 +16,10 @@ CFLAGS  = -I$(EFIINC) -I$(EFIINC)/$(ARCH) -I$(EFIINC)/protocol -Isrc \
           -O2 -Wall -Wextra -Wno-unused-parameter -Wno-pointer-sign -Wno-missing-field-initializers \
           -fpic -fshort-wchar -ffreestanding -fno-stack-protector -fno-stack-check \
           -fno-strict-aliasing -mno-red-zone -maccumulate-outgoing-args \
-          -mno-mmx -mno-sse -DGNU_EFI_USE_MS_ABI -DEFI_FUNCTION_WRAPPER $(CFLAGS_EXTRA)
+          -mno-mmx -mno-sse -DGNU_EFI_USE_MS_ABI -DEFI_FUNCTION_WRAPPER $(CFLAGS_EXTRA) \
+          -DPICKER_VERSION='L"$(VERSION)"'
+#   Version shown on the main screen:  make VERSION=4.3.3   (a leading v is dropped)
+VERSION ?= 4.3.3
 LDFLAGS = -nostdlib -znocombreloc -T $(EFILIB)/elf_$(ARCH)_efi.lds -shared -Bsymbolic \
           -L$(EFILIB) $(EFILIB)/crt0-efi-$(ARCH).o
 

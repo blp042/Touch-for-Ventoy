@@ -1,6 +1,6 @@
 # Developer notes (original project README)
 
-These notes are the detailed original README for vtoy_picker / Touch for Ventoy v4.2.
+These notes are the detailed original README for vtoy_picker / Touch for Ventoy, updated through v4.3.3.
 Personal names, machine names, and user-specific recovery-disk names have been
 replaced with generic wording. Paths such as `test/`, `screens/`, `deploy/`,
 and `drivers/exfat_x64.efi` refer to the development workspace used while
@@ -533,3 +533,214 @@ Built 2026-12-24. Previous version (v4.1) is in `backup_before_v4_2/`.
 | Save 1920x1200; simulated reboot from a 1200x1920 firmware mode applies saved 1920x1200 | pass | 42, 43 |
 | Back discards an unsaved timer change; cfg stays autoboot=0, mode 1920x1200 | pass | 46, 47 |
 | Earlier in this v4.2 pass: portrait rotation 90 saved, reboot kept it, Settings tap landed; preview 1920x1080 then Back restored 1920x1200 | pass | 16, 17, 18, 21, 22 |
+
+## v4.3: "Rescan for Ventoy"
+
+Built 2026-12-25. Previous version (v4.2) is in `backup_before_v4_3/`.
+
+* If the Ventoy stick is not found at startup, the main screen now shows a large **Rescan for Ventoy** button in the empty list area, plus Start Windows, Restart and Power off as before. The hint line says to plug in the stick and tap **Rescan for Ventoy**.
+* Tapping it shows **Looking for Ventoy...**. The picker asks the firmware to connect every controller (`ConnectController` on all handles, recursive), which is how a USB stick plugged in after boot gets enumerated, waits about 1.5 seconds and searches again. If Ventoy is still missing it waits 2 more seconds and tries once more. Extra drivers from `\EFI\tools\drivers` are loaded only if they were not already loaded.
+* If Ventoy is found, the normal list appears, built exactly as at startup. If not, the screen stays and the status line reads **Ventoy stick still not found**, followed by the driver message if there is one.
+* Keyboard: the button is part of the normal button list. On the not-found screen it is the first button, so Enter or Space activates it right away; arrow keys or Tab move the focus and show the yellow focus ring as elsewhere.
+* Auto-boot: if Ventoy was not found at startup, no countdown runs during that boot, not even to Start Windows. After a successful rescan the list is shown without a countdown, because the user is there. When Ventoy is present at startup, auto-boot works as in v4.2.
+* Not added: the button is not shown when the Ventoy data partition is found but the VTOYEFI partition is missing. In that case the list is shown with the existing warning.
+* Limitation: most firmware enumerates a newly plugged USB stick when asked to connect all controllers, but some firmware may not. If Rescan does not find the stick, Restart with the stick plugged in still works.
+
+### v4.3 testing (QEMU/OVMF, qemu-xhci; screens in `test/v4_3/`)
+
+| Check | Result | Screens |
+|---|---|---|
+| Boot with no Ventoy disk: "Ventoy stick not found", large "Rescan for Ventoy" button | pass | 01 |
+| Tap Rescan with no stick: "Ventoy stick still not found", driver message kept | pass | 02 |
+| Hot-plug the Ventoy stick (drive_add + device_add usb-storage on xhci.0); screen unchanged until Rescan | pass | 03 |
+| Tap Rescan after hot-plug: normal list with F6 entries and images | pass | 04 |
+| Normal boot with the stick present: list unchanged | pass | 05 |
+| Rotate 90 (portrait): button shown, tap on it lands (logical 599,470), still not found, then hot-plug and tap shows the list | pass | 07, 09, 10 |
+| Keyboard: Enter on the not-found screen activates Rescan (portrait) | pass | 08 |
+| autoboot=30, default Start Windows, no stick: no countdown after 45 s | pass | 11 |
+| Same session, hot-plug and Rescan finds Ventoy: list shown, no countdown after 35 s | pass | 12, 13 |
+| autoboot=30 with the stick present at startup: countdown runs as before | pass | 14 |
+
+### v4.3 follow-up: Start Windows hidden when Windows is absent
+
+* At startup, and again after every **Rescan for Ventoy**, the picker looks for Windows Boot Manager (bootmgfw.efi in EFI/Microsoft/Boot) on its own volume and then on every other file-system volume, the same way **Start Windows** finds Windows.
+* If it is not found, **Start Windows** and its star are not drawn, on the main list and on the not-found screen. The list area grows into the freed row; the bottom button rows stay at the bottom.
+* A saved default or last choice of @windows is then treated like a missing default: no auto-boot countdown, and the header shows "Default @windows not found - auto-boot skipped".
+* Keyboard navigation skips the missing button because it is not in the button list.
+* On the not-found screen without Windows the hint no longer mentions Start Windows. Settings and the disabled Prev/Next buttons are still shown there, next to Rescan for Ventoy, Restart and Power off.
+
+| Check | Result | Screens |
+|---|---|---|
+| ESP without bootmgfw.efi, no stick: not-found screen, no Start Windows | pass | 15 |
+| Same, arrow keys move focus Restart -> Settings, never to a hidden Start Windows | pass | 16 |
+| ESP without bootmgfw.efi, stick present: list without Start Windows, all 6 items on one page | pass | 17 |
+| Same, default=@windows, autoboot=30: "Default @windows not found - auto-boot skipped", no countdown after 45 s | pass | 18, 19 |
+| ESP with bootmgfw.efi, default=@windows, autoboot=30: Start Windows shown, countdown runs | pass | 20 |
+| Cancel countdown, tap Start Windows: Windows Boot Manager stub reached | pass | 21, 22 |
+| Portrait, no Windows, no stick; hot-plug and Rescan shows the list without Start Windows | pass | 23, 24 |
+| Portrait with Windows: Start Windows shown as before | pass | 25 |
+
+## v4.3.1: version on the main screen, any key cancels auto-boot
+
+Built 2026-12-25. Previous version (v4.3) is in backup_before_v4_3_1/.
+
+* The header of the main screen (list and "Ventoy stick not found") now reads "Ventoy Touch Picker v4.3.1", with the page indicator after it as before.
+* Build with another version string: make CC=gcc VERSION=4.3.2 (a leading "v", as in a git tag v4.3.2, is dropped).
+* While the auto-boot countdown runs, pressing any key cancels it, the same as tapping CANCEL. This includes keys the normal console input does not report, when the firmware offers SimpleTextInputEx.
+* Every key press is recorded in vtoy_picker_keys.log next to vtoy_picker.cfg (for example \EFI\tools\vtoy_picker_keys.log), but only when the Debug setting is on (since v4.3.3). Each line has a counter, the input source (Ex or ConIn), the scan code and unicode character in hex, and for Ex the shift and toggle state. The file grows by appending and is kept at about 8 KB. Nothing is written during the countdown; entries are saved when the countdown stops and when leaving the picker.
+
+## v4.3.2: Save closes Settings, countdown once per boot
+
+Built 2026-12-25. Previous version (v4.3.1) is in backup_before_v4_3_2/.
+
+* In Settings, tapping Save saves and returns to the main screen. Back still discards unsaved changes and returns.
+* The auto-boot countdown runs only once per boot, right after a fresh boot or reboot. It never starts again after leaving Settings, after Undo changes, after a rescan, or after starring a default.
+* The Settings hint now reads "any tap or key cancels".
+
+## v4.3.3: key log only when Debug is on
+
+Built 2026-12-25. Previous version (v4.3.2) is in backup_before_v4_3_3/.
+
+* vtoy_picker_keys.log is written only when the Debug setting is on. With Debug off, no key log file is created or updated. Key events are still printed to the serial log.
+* Any key still cancels the auto-boot countdown, for example from a USB keyboard. On the Yoga Book, the power and volume buttons do not reach the picker, because the firmware does not expose them.
+
+### Changes from v4.3 to v4.3.3
+
+| Version | Change |
+|---|---|
+| v4.3 | "Rescan for Ventoy" button on the "Ventoy stick not found" screen |
+| v4.3 | Start Windows hidden when no Windows Boot Manager is found |
+| v4.3.1 | Version shown in the main screen header, beside the name |
+| v4.3.1 | Any key cancels the auto-boot countdown |
+| v4.3.2 | Save in Settings saves and returns to the main screen |
+| v4.3.2 | The auto-boot countdown runs at most once per boot |
+| v4.3.3 | The key log file is written only when Debug is on |
+
+
+## Installing from Linux (or a Linux live USB)
+
+These steps add **Touch for Ventoy** to a PC that runs Linux, or to a PC with no operating system. You need:
+
+* the release file `vtoy_picker.efi`
+* UEFI firmware (not legacy BIOS)
+* **Secure Boot turned off** in the firmware setup, because the picker is not signed for Secure Boot
+
+Ventoy itself can stay on its USB stick. The picker is installed on the computer's EFI System Partition (ESP), not on the stick.
+
+### 1. Get a Linux terminal
+
+* **Linux PC:** open a terminal.
+* **PC with no OS (or Windows only):** boot a Linux live USB, for example an Ubuntu desktop ISO. You can put that ISO on a Ventoy stick and start it from the Ventoy menu. Choose "Try Ubuntu" so nothing is installed. Open a terminal.
+
+If `efibootmgr` is missing on the live system, install it while online: `sudo apt update && sudo apt install efibootmgr`.
+
+Check that the PC booted in UEFI mode. This directory exists only in UEFI mode:
+
+```
+ls /sys/firmware/efi
+```
+
+### 2. Find the EFI System Partition
+
+```
+lsblk -o NAME,FSTYPE,PARTTYPE,MOUNTPOINT
+```
+
+The ESP is the small partition (usually 100 MB to 1 GB) with `FSTYPE` `vfat`. Its `PARTTYPE` is `c12a7328-f81f-11d2-ba4b-00a0c93ec93b`, the EFI System partition type. On an installed Linux it is usually mounted at `/boot/efi` (sometimes `/efi` or `/boot`).
+
+Write down its name:
+
+* SATA, USB or eMMC disks: `/dev/sda1` means disk `/dev/sda`, partition `1`.
+* NVMe disks: `/dev/nvme0n1p1` means disk `/dev/nvme0n1`, partition `1`.
+
+In the commands below, `/dev/X` is the disk and `N` is the partition number. For `/dev/nvme0n1p1`, `/dev/X` is `/dev/nvme0n1` and `N` is `1`.
+
+If the ESP is not mounted yet (typical on a live USB), mount it:
+
+```
+sudo mkdir -p /mnt/esp
+sudo mount /dev/nvme0n1p1 /mnt/esp
+```
+
+Use your ESP's name instead of `/dev/nvme0n1p1`. Below, `<esp>` is where the ESP is mounted: `/boot/efi` on an installed Linux, or `/mnt/esp` if you mounted it yourself.
+
+### 3. Copy the picker
+
+```
+sudo mkdir -p <esp>/EFI/tools
+sudo cp vtoy_picker.efi <esp>/EFI/tools/vtoy_picker.efi
+```
+
+Run the copy from the folder that contains the downloaded `vtoy_picker.efi`.
+
+Optional: if the Ventoy stick uses exFAT and the firmware cannot read exFAT, also copy `exfat_x64.efi` to `<esp>/EFI/tools/drivers/exfat_x64.efi` (create that folder with `sudo mkdir -p <esp>/EFI/tools/drivers`). The picker loads drivers from that folder when it cannot find Ventoy.
+
+Check the copy:
+
+```
+ls -l <esp>/EFI/tools
+```
+
+### 4. Add the firmware boot entry
+
+Example for an ESP at `/dev/nvme0n1p1`:
+
+```
+sudo efibootmgr --create --disk /dev/nvme0n1 --part 1 --loader '\EFI\tools\vtoy_picker.efi' --label 'Touch for Ventoy'
+```
+
+Example for an ESP at `/dev/sda1`:
+
+```
+sudo efibootmgr --create --disk /dev/sda --part 1 --loader '\EFI\tools\vtoy_picker.efi' --label 'Touch for Ventoy'
+```
+
+The single quotes keep the backslashes. Then list the entries:
+
+```
+efibootmgr
+```
+
+The output looks like `Boot0003* Touch for Ventoy`. `efibootmgr --create` normally puts the new entry first in the boot order, so the picker starts on the next boot.
+
+### 5. Boot order (optional)
+
+To choose the order yourself, list the entries and pass the numbers in the order you want. For example, to start the picker (`0003`) before Linux (`0001`) and Windows (`0000`):
+
+```
+sudo efibootmgr -o 0003,0001,0000
+```
+
+You can also leave the boot order alone and pick **Touch for Ventoy** from the firmware boot menu (often F12, F11, F10 or Esc, depending on the PC).
+
+If you mounted the ESP yourself, unmount it:
+
+```
+sudo umount <esp>
+```
+
+Reboot with the Ventoy stick plugged in. The picker lists the images on the stick.
+
+**Start Windows** is shown only when Windows Boot Manager (`\EFI\Microsoft\Boot\bootmgfw.efi`) is found. On a PC without Windows the button is hidden, and Restart and Power off are still available.
+
+### Settings
+
+The picker creates `\EFI\tools\vtoy_picker.cfg` on the ESP when you change something in **Settings** and tap **Save** (or star a default). You do not need to create it.
+
+### Uninstall
+
+Find the entry number:
+
+```
+efibootmgr
+```
+
+Delete the entry (replace `0003` with your number) and remove the file:
+
+```
+sudo efibootmgr -b 0003 -B
+sudo rm <esp>/EFI/tools/vtoy_picker.efi
+sudo rm -f <esp>/EFI/tools/vtoy_picker.cfg
+```
+
+If `\EFI\tools` also holds the optional driver folder and nothing else uses it, you can remove that folder too: `sudo rm -r <esp>/EFI/tools/drivers`.
