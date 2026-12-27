@@ -1,5 +1,17 @@
 # Touch for Ventoy
 
+## Why I made this
+
+This program grew out of my interest in Ventoy and my wish to get it running on my Lenovo Yoga Book, specifically the Windows model, the YB1-X91F. I love how portable it is, and I love its touchscreen, Halo keyboard and built-in Wacom tablet.
+
+Ventoy lets me choose from several ISOs to boot, which makes it easy to try other operating systems. However, Ventoy works with neither the Halo keyboard nor the touchscreen, so I needed a front end that would let me pick the ISO or WIM file I wanted by touch.
+
+I noticed that the Windows "Metro" boot menu accepted touch input, and that rEFInd partly worked. Still, I really like how easy Ventoy is to use, and I figured there had to be a way to give it a touch interface, ideally without modifying Ventoy itself. That's how this project was born.
+
+I didn't know how to go about it, so I enlisted the help of AI, namely Grok Bot. At first I just wanted to know whether it was feasible. From there we moved on to a prototype, and then to what you see here.
+
+I'm pleased to finally put it on GitHub for everyone to use as is, or to modify as they see fit. I use it in its current state on my Yoga Book, and I hope you find it useful on any touchscreen device you have.
+
 Touch for Ventoy is a touchscreen UEFI boot picker for [Ventoy](https://www.ventoy.net/).
 It is meant for devices such as the Lenovo Yoga Book that have no usable keyboard
 before an operating system starts. The picker is a small x86_64 EFI application
