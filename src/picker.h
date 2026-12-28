@@ -45,6 +45,10 @@ typedef struct {
 VOID       JsonInspect(const CHAR8 *buf, UINTN len, JSON_INFO *info);
 EFI_STATUS JsonSetDefault(const CHAR8 *buf, UINTN len, const CHAR8 *value,
                           CHAR8 **out, UINTN *outlen, CHAR16 *err, UINTN errsz);
+/* Remove VTOY_DEFAULT_IMAGE and VTOY_MENU_TIMEOUT from control and control_uefi.
+ * *changed is FALSE when neither key is present; *out is then NULL. */
+EFI_STATUS JsonClearAutoBoot(const CHAR8 *buf, UINTN len, CHAR8 **out, UINTN *outlen,
+                             BOOLEAN *changed, CHAR16 *err, UINTN errsz);
 EFI_STATUS JsonFitToSize(CHAR8 **buf, UINTN *len, UINTN target);
 
 /* ---------- raw exFAT in-place rewrite (exfat.c) ---------- */

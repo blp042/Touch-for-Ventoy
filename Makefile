@@ -3,7 +3,7 @@
 #   make            -> vtoy_picker.efi
 #   make test-stub  -> test/ventoy_stub.efi (fake Ventoy used for QEMU testing)
 #   Options: make CFLAGS_EXTRA='-DROTATE_UI=90 -DSWAP_TOUCH_AXES=1 -DTOUCH_DEBUG=1'
-#   Version: make VERSION=1.0.0   (shown as "v1.0.0" beside the name; default 1.0.0)
+#   Version: make VERSION=1.0.1   (shown as "v1.0.1" beside the name; default 1.0.1)
 
 ARCH       := x86_64
 EFIINC     ?= /usr/include/efi
@@ -18,8 +18,8 @@ CFLAGS  = -I$(EFIINC) -I$(EFIINC)/$(ARCH) -I$(EFIINC)/protocol -Isrc \
           -fno-strict-aliasing -mno-red-zone -maccumulate-outgoing-args \
           -mno-mmx -mno-sse -DGNU_EFI_USE_MS_ABI -DEFI_FUNCTION_WRAPPER $(CFLAGS_EXTRA) \
           -DPICKER_VERSION='L"$(VERSION)"'
-#   Version shown on the main screen:  make VERSION=1.0.0   (a leading v is dropped)
-VERSION ?= 1.0.0
+#   Version shown on the main screen:  make VERSION=1.0.1   (a leading v is dropped)
+VERSION ?= 1.0.1
 LDFLAGS = -nostdlib -znocombreloc -T $(EFILIB)/elf_$(ARCH)_efi.lds -shared -Bsymbolic \
           -L$(EFILIB) $(EFILIB)/crt0-efi-$(ARCH).o
 
@@ -46,7 +46,12 @@ test-stub: test/ventoy_stub.efi
 src/font8x16.h:
 	python3 tools/mkfont.py
 
+# Host-side tests for the ventoy.json editor. Uses the host compiler, not the EFI flags.
+json-test:
+	gcc -Wall -Wextra -O2 -fshort-wchar -Itest/host-efi -Isrc -o /tmp/json_clear_test test/json_clear_test.c src/json.c
+	/tmp/json_clear_test
+
 clean:
 	rm -f src/*.o test/*.o *.so test/*.so test/*.efi vtoy_picker.efi
 
-.PHONY: all clean test-stub
+.PHONY: all clean test-stub json-test
