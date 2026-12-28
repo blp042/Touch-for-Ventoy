@@ -13,13 +13,20 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # ubuntu-latest is currently Ubuntu 26.04 on an amd64v3 runner. Its gnu-efi
+    # static libraries are built with BMI2 (for example shrx). The Yoga Book
+    # Atom CPU does not implement BMI2, so that EFI binary dies with #UD before
+    # it draws. Debian 13 (trixie) matches the known-good local build:
+    # gcc 14.2, binutils 2.44, gnu-efi 3.0.18, plain amd64.
+    container:
+      image: debian:trixie
     steps:
-      - uses: actions/checkout@v4
-
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential gnu-efi
+          apt-get update
+          apt-get install -y build-essential gnu-efi git ca-certificates
+
+      - uses: actions/checkout@v4
 
       - name: Build
         run: make CC=gcc
@@ -29,6 +36,13 @@ jobs:
           test -f vtoy_picker.efi
           file vtoy_picker.efi
           sha256sum vtoy_picker.efi
+          # BMI2 is not available on the Yoga Book CPU. Fail the build if the
+          # toolchain emitted those instructions.
+          if objdump -d vtoy_picker.efi | grep -E -q 'shrx|shlx|sarx|bzhi|pext|pdep|mulx|rorx'; then
+            echo "EFI binary contains BMI2 instructions"
+            objdump -d vtoy_picker.efi | grep -E 'shrx|shlx|sarx|bzhi|pext|pdep|mulx|rorx'
+            exit 1
+          fi
 
       - name: Upload vtoy_picker.efi
         uses: actions/upload-artifact@v4
