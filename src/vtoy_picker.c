@@ -26,7 +26,7 @@
 /* v4.3.1: version shown on the main screen. Defined here unless the Makefile
  * (VERSION=...) or a CI build passes -DPICKER_VERSION=L"..." on the command line. */
 #ifndef PICKER_VERSION
-#define PICKER_VERSION L"4.3.3"
+#define PICKER_VERSION L"1.0.0"
 #endif
 
 /* ======================= compile-time configuration ======================= */
@@ -92,12 +92,16 @@ typedef struct {
     INTN autoboot;                /* auto-boot countdown seconds, 0 = off        */
     INTN remember_last;           /* 1: the last booted entry is the default     */
     INTN mode_w, mode_h;          /* saved GOP resolution, 0 = firmware's mode   */
-    CHAR8 def[512];               /* starred default: "@windows" or a VTOY_DEFAULT_IMAGE value */
+    CHAR8 def[512];               /* starred default: a VTOY_DEFAULT_IMAGE value (old "@windows" = none) */
     CHAR8 last[512];              /* last booted entry, same format              */
+    /* v4.3.4 */
+    INTN confirm_boot;            /* 1: ask "Set as default and boot?" before booting a picked entry (default) */
+    /* v4.4.2 */
+    INTN text_size;               /* 0 small, 1 normal (default), 2 large, 3 extra large */
 } CONFIG;
 static CONFIG gCfg = { ROTATE_UI, SWAP_TOUCH_AXES, INVERT_X, INVERT_Y,
                        10000, 0, 10000, 0, TOUCH_DEBUG, ACCEPT_ZERO_BUTTON_TOUCH,
-                       0, 0, 0, 0, "", "" };
+                       0, 0, 0, 0, "", "", 1, 1 };
 static BOOLEAN gCfgLoaded = FALSE;
 
 static EFI_ABSOLUTE_POINTER_PROTOCOL *gPtr[MAX_POINTERS];
@@ -214,12 +218,28 @@ static VOID PhysToLog(INTN px, INTN py, INTN *lx, INTN *ly)
     }
 }
 
+static UINTN gBaseScale = 3;      /* v4.4.2: scale from the resolution alone (= v4.4.1 gScale) */
+static UINTN gLineScale = 2;      /* v4.4.2: scale of the yellow header line (2 in v4.4.1)     */
+
+/* v4.4.2: the 8x16 bitmap font is drawn in whole-pixel steps only, so the text sizes are
+ * neighbouring integer scales: Small = base-1 (min 1), Normal = base, Large = base+1,
+ * Extra large = base+2. */
+static UINTN TextSizeScale(UINTN base, INTN ts)
+{
+    INTN sc = (INTN)base + (ts - 1);
+    if (sc < 1) sc = 1;
+    return (UINTN)sc;
+}
+
 static VOID SetupLogical(VOID)
 {
     if (gCfg.rotate == 90 || gCfg.rotate == 270) { gLW = gPH; gLH = gPW; }
     else { gLW = gPW; gLH = gPH; }
     UINT32 m = gLW < gLH ? gLW : gLH;
-    gScale = m >= 1000 ? 3 : (m >= 600 ? 2 : 1);
+    gBaseScale = m >= 1000 ? 3 : (m >= 600 ? 2 : 1);
+    gScale = TextSizeScale(gBaseScale, gCfg.text_size);
+    gLineScale = (2 * gScale + gBaseScale / 2) / gBaseScale;   /* Normal: exactly 2 */
+    if (gLineScale < 1) gLineScale = 1;
 }
 
 /* Copy back buffer to the screen, rotating if needed */
@@ -288,7 +308,7 @@ static BOOLEAN IsKnownCfgKey(const CHAR8 *k)
     static const CHAR8 *keys[] = { (CHAR8 *)"rotate", (CHAR8 *)"swap", (CHAR8 *)"invx", (CHAR8 *)"invy",
         (CHAR8 *)"ax", (CHAR8 *)"bx", (CHAR8 *)"ay", (CHAR8 *)"by", (CHAR8 *)"debug", (CHAR8 *)"zerobtn",
         (CHAR8 *)"autoboot", (CHAR8 *)"remember_last", (CHAR8 *)"default", (CHAR8 *)"last",
-        (CHAR8 *)"mode_w", (CHAR8 *)"mode_h" };
+        (CHAR8 *)"mode_w", (CHAR8 *)"mode_h", (CHAR8 *)"confirm_boot", (CHAR8 *)"text_size" };
     for (UINTN i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) if (!AStrICmp(k, keys[i])) return TRUE;
     return FALSE;
 }
@@ -327,6 +347,10 @@ static VOID LoadConfig(VOID)
             else if (!AStrICmp(line, (CHAR8 *)"last"))    CopyTrimmed(gCfg.last, sizeof(gCfg.last), eq + 1);
             else if (!AStrICmp(line, (CHAR8 *)"mode_w"))  gCfg.mode_w = (v > 0 && v < 16384) ? v : 0;
             else if (!AStrICmp(line, (CHAR8 *)"mode_h"))  gCfg.mode_h = (v > 0 && v < 16384) ? v : 0;
+            /* v4.3.4: missing key keeps the default (ask) */
+            else if (!AStrICmp(line, (CHAR8 *)"confirm_boot")) gCfg.confirm_boot = v != 0;
+            /* v4.4.2: missing or invalid key keeps Normal */
+            else if (!AStrICmp(line, (CHAR8 *)"text_size")) gCfg.text_size = (v >= 0 && v <= 3) ? v : 1;
             *eq = '=';
         }
         if (!known && line[0] != '#') {
@@ -342,6 +366,7 @@ static VOID LoadConfig(VOID)
         gCfg.rotate, gCfg.swap, gCfg.invx, gCfg.invy, gCfg.ax, gCfg.bx, gCfg.ay, gCfg.by);
     Log(L"config v4: autoboot=%d remember_last=%d default='%a' last='%a' mode=%dx%d",
         gCfg.autoboot, gCfg.remember_last, gCfg.def, gCfg.last, gCfg.mode_w, gCfg.mode_h);
+    Log(L"config v4.3.4: confirm_boot=%d", gCfg.confirm_boot);
 }
 
 static EFI_STATUS SaveConfig(VOID)
@@ -351,9 +376,10 @@ static EFI_STATUS SaveConfig(VOID)
     SPrint(w, sizeof(w),
            L"# vtoy_picker settings (written by the calibration screen)\n"
            L"rotate=%d\nswap=%d\ninvx=%d\ninvy=%d\nax=%d\nbx=%d\nay=%d\nby=%d\ndebug=%d\nzerobtn=%d\n"
-           L"autoboot=%d\nremember_last=%d\nmode_w=%d\nmode_h=%d\n",
+           L"autoboot=%d\nremember_last=%d\nmode_w=%d\nmode_h=%d\nconfirm_boot=%d\ntext_size=%d\n",
            gCfg.rotate, gCfg.swap, gCfg.invx, gCfg.invy, gCfg.ax, gCfg.bx, gCfg.ay, gCfg.by,
-           gCfg.debug, gCfg.zerobtn, gCfg.autoboot, gCfg.remember_last, gCfg.mode_w, gCfg.mode_h);
+           gCfg.debug, gCfg.zerobtn, gCfg.autoboot, gCfg.remember_last, gCfg.mode_w, gCfg.mode_h,
+           gCfg.confirm_boot, gCfg.text_size);
     CHAR8 *a = Utf16ToUtf8(w);
     CHAR8 *dw = Utf16ToUtf8(L"default="), *lw = Utf16ToUtf8(L"last=");
     UINTN total = AStrLen(a) + AStrLen(dw) + AStrLen(gCfg.def) + AStrLen(lw) + AStrLen(gCfg.last) + gCfgExtraLen + 4;
@@ -748,6 +774,8 @@ typedef struct {
     UINT32 color;
     BOOLEAN enabled, keep_tail, left;
     UINTN tscale;                 /* v4.2: label scale, 0 = gScale */
+    BOOLEAN checkrow;             /* v4.3.4: draw as a checkbox row (box + label)  */
+    BOOLEAN checked;              /* v4.3.4: check mark shown in the box           */
 } BUTTON;
 static BUTTON gBtn[MAX_BUTTONS];
 static UINTN  gNBtn;
@@ -768,10 +796,38 @@ static VOID AddBtn(INTN x, INTN y, INTN w, INTN h, INTN id, const CHAR16 *label,
     b->x = x; b->y = y; b->w = w; b->h = h; b->id = id; b->label = label;
     b->color = en ? color : C_BTN_DIS; b->enabled = en; b->keep_tail = tail; b->left = FALSE;
     b->tscale = 0;
+    b->checkrow = FALSE; b->checked = FALSE;
+}
+
+/* v4.3.4: a checkbox row: a large square box at the left, the label beside it.
+ * The whole row is the touch target. */
+#define C_CHECK 0x4CD97B
+static VOID DrawCheckRow(BUTTON *b, BOOLEAN pressed, BOOLEAN focus)
+{
+    Fill(b->x, b->y, b->w, b->h, pressed ? 0x3D5166 : C_BTN);
+    Frame(b->x - 4, b->y - 4, b->w + 8, b->h + 8, 4, focus ? C_FOCUS : C_BG);
+    INTN bs = b->h * 2 / 3; if (bs < 24) bs = 24;
+    INTN bx = b->x + b->h / 3, by = b->y + (b->h - bs) / 2;
+    INTN t = bs / 12; if (t < 2) t = 2;
+    Fill(bx, by, bs, bs, 0xFFFFFF);
+    Fill(bx + t, by + t, bs - 2 * t, bs - 2 * t, pressed ? 0x3D5166 : C_BG);
+    if (b->checked) {
+        /* check mark: short stroke down-right, then long stroke up-right */
+        INTN th = bs / 8; if (th < 3) th = 3;
+        INTN x0 = bx + bs * 18 / 100, y0 = by + bs * 50 / 100;
+        INTN x1 = bx + bs * 40 / 100, y1 = by + bs * 72 / 100;
+        INTN x2 = bx + bs * 82 / 100, y2 = by + bs * 26 / 100;
+        for (INTN i = 0; i <= x1 - x0; i++) Fill(x0 + i, y0 + (y1 - y0) * i / (x1 - x0) - th / 2, th, th, C_CHECK);
+        for (INTN i = 0; i <= x2 - x1; i++) Fill(x1 + i, y1 + (y2 - y1) * i / (x2 - x1) - th / 2, th, th, C_CHECK);
+    }
+    UINTN sc = b->tscale ? b->tscale : gScale;
+    INTN tx = bx + bs + b->h / 3;
+    DrawText(tx, b->y + (b->h - 16 * (INTN)sc) / 2, b->label, sc, C_TEXT, b->x + b->w - tx - 8, FALSE);
 }
 
 static VOID DrawBtn(BUTTON *b, BOOLEAN pressed, BOOLEAN focus)
 {
+    if (b->checkrow) { DrawCheckRow(b, pressed, focus); return; }
     Fill(b->x, b->y, b->w, b->h, pressed ? C_PRESS : b->color);
     Frame(b->x - 4, b->y - 4, b->w + 8, b->h + 8, 4, focus ? C_FOCUS : C_BG);  /* erase old focus ring */
     UINT32 tc = b->enabled ? C_TEXT : C_TEXT_DIM;
@@ -1019,6 +1075,8 @@ static VOID RestoreEntryMode(UINT32 entryMode)
 #define ID_SET_UNDO   5
 #define ID_SET_BACK   6
 #define ID_ROTATE_BS  571
+#define ID_ASKBOOT    572   /* v4.3.4: "Ask before booting" toggle */
+#define ID_TEXT_BASE  580   /* v4.4.2: Text size buttons 580..583 */
 
 static BOOLEAN SettingsDirty(const CONFIG *saved)
 {
@@ -1026,7 +1084,9 @@ static BOOLEAN SettingsDirty(const CONFIG *saved)
            saved->rotate != gCfg.rotate || saved->mode_w != gCfg.mode_w || saved->mode_h != gCfg.mode_h ||
            saved->debug != gCfg.debug || saved->swap != gCfg.swap || saved->invx != gCfg.invx ||
            saved->invy != gCfg.invy || saved->ax != gCfg.ax || saved->bx != gCfg.bx ||
-           saved->ay != gCfg.ay || saved->by != gCfg.by;
+           saved->ay != gCfg.ay || saved->by != gCfg.by ||
+           saved->confirm_boot != gCfg.confirm_boot ||   /* v4.3.4 */
+           saved->text_size != gCfg.text_size;           /* v4.4.2 */
 }
 
 static VOID RestoreSettings(const CONFIG *saved, UINT32 entryMode)
@@ -1049,6 +1109,34 @@ static UINTN FitLabelScale(const CHAR16 *label, INTN w)
     return sc;
 }
 
+/* v4.4.2: Settings scale. Starts at the chosen text size and is lowered (never below the
+ * Normal scale of this resolution, and never below 1) until the fixed rows, both label lines,
+ * the Text size row, the resolution label and at least one row of resolution buttons fit
+ * above Undo/Save/Back. So every control stays on screen and Normal is always reachable. */
+static UINTN SettingsScale(VOID)
+{
+    BOOLEAN landscape = gLW >= gLH;
+    UINTN floor = gBaseScale;
+    if (gScale < floor) floor = gScale;          /* Small may be below Normal */
+    for (UINTN s = gScale; s > floor; s--) {
+        UINTN pad = landscape ? 4 * s : 5 * s;
+        if (pad < 6) pad = 6;
+        INTN bh = landscape ? (16 * (INTN)s + 18) : (16 * (INTN)s + 28);
+        if (bh < 52) bh = 52;
+        if (gLH < 700 && bh > 56) bh = 56;
+        INTN ts = s > 1 ? s - 1 : 1;
+        INTN y = 16 * (INTN)s + 2 * (INTN)pad + (INTN)pad;          /* header + pad */
+        if (gCfg.debug) y += 2 * (16 * ts + (INTN)pad / 2);          /* worst case: two debug lines */
+        y += (landscape ? 2 : 3) * (bh + (INTN)pad);                /* Remember/Rotate + Verify row */
+        y += 2 * (16 * ts + (INTN)pad / 2) + 2 * (bh + (INTN)pad);  /* auto-boot + text size label/row */
+        y += 16 * ts + (INTN)pad / 2;                               /* resolution label */
+        /* bottom row + unsaved line + the resolution nav row (always reserved, harmless if not needed) */
+        INTN bottom = bh + (INTN)pad + 16 * ts + (INTN)pad / 2 + (INTN)pad + bh + (INTN)pad;
+        if (y + bh + (INTN)pad <= (INTN)gLH - bottom) return s;
+    }
+    return floor;
+}
+
 static VOID TouchTest(VOID)
 {
     UINTN mpage = 0;
@@ -1059,7 +1147,10 @@ static VOID TouchTest(VOID)
     for (;;) {
         BOOLEAN dirty = SettingsDirty(&saved);
         BOOLEAN landscape = gLW >= gLH;
-        UINTN s = gScale, pad = landscape ? 4 * s : 5 * s;
+        gScale = TextSizeScale(gBaseScale, gCfg.text_size);   /* v4.4.2: uncapped chosen scale */
+        UINTN s = SettingsScale();
+        gScale = s;                       /* button labels and FitLabelScale follow the Settings scale */
+        UINTN pad = landscape ? 4 * s : 5 * s;
         if (pad < 6) pad = 6;
         INTN bh = landscape ? (16 * (INTN)s + 18) : (16 * (INTN)s + 28);
         if (bh < 52) bh = 52;
@@ -1096,17 +1187,6 @@ static VOID TouchTest(VOID)
             }
         }
 
-        DrawText(pad, y, L"Auto-boot countdown (boots the starred default; any tap or key cancels)", ts, C_TEXT, gLW - 2 * pad, FALSE);
-        y += 16 * ts + pad / 2;
-        INTN tw = (gLW - 7 * pad) / 6;
-        static CHAR16 *tl[6] = { L"Off", L"3 s", L"5 s", L"10 s", L"20 s", L"30 s" };
-        for (INTN i = 0; i < 6; i++) {
-            AddBtn(pad + i * (tw + pad), y, tw, bh, ID_TIMER_BASE + i, tl[i],
-                   gCfg.autoboot == kTimers[i] ? C_BTN_DEF : C_BTN, TRUE, FALSE);
-            gBtn[gNBtn - 1].tscale = FitLabelScale(tl[i], tw);
-        }
-        y += bh + pad;
-
         static CHAR16 rls[2][48] = { L"Remember last boot option: off", L"Remember last boot option: on" };
         static CHAR16 rotl[4][44];
         INTN ri = gCfg.rotate == 90 ? 1 : gCfg.rotate == 180 ? 2 : gCfg.rotate == 270 ? 3 : 0;
@@ -1131,11 +1211,54 @@ static VOID TouchTest(VOID)
             y += bh + pad;
         }
 
+        /* v4.3.8: row of three equal buttons directly under Remember/Rotate: Verify boot, Calibrate, Debug */
+        {
+            INTN cw3 = (gLW - 4 * pad) / 3;
+            static CHAR16 askl[2][24] = { L"Verify boot: off", L"Verify boot: on" };
+            const CHAR16 *askt = askl[gCfg.confirm_boot ? 1 : 0];
+            AddBtn(pad, y, cw3, bh, ID_ASKBOOT, askt, gCfg.confirm_boot ? C_BTN_DEF : C_BTN, TRUE, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(askt, cw3);
+            AddBtn(2 * pad + cw3, y, cw3, bh, ID_SET_CAL, L"Calibrate", C_BTN, gNPtr > 0, FALSE);   /* v4.3.9: same background as the other ordinary buttons */
+            gBtn[gNBtn - 1].tscale = FitLabelScale(L"Calibrate", cw3);
+            AddBtn(3 * pad + 2 * cw3, y, gLW - 4 * pad - 2 * cw3, bh, ID_SET_DEBUG, gCfg.debug ? L"Debug: on" : L"Debug: off", C_BTN, TRUE, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(gCfg.debug ? L"Debug: on" : L"Debug: off", gLW - 4 * pad - 2 * cw3);
+            y += bh + pad;
+        }
+
+        /* v4.3.9: auto-boot countdown label and timer buttons moved below the Verify/Calibrate/Debug row */
+        DrawText(pad, y, L"Auto-boot countdown (boots the starred default; any tap or key cancels)", ts, C_TEXT, gLW - 2 * pad, FALSE);
+        y += 16 * ts + pad / 2;
+        INTN tw = (gLW - 7 * pad) / 6;
+        static CHAR16 *tl[6] = { L"Off", L"3 s", L"5 s", L"10 s", L"20 s", L"30 s" };
+        for (INTN i = 0; i < 6; i++) {
+            AddBtn(pad + i * (tw + pad), y, tw, bh, ID_TIMER_BASE + i, tl[i],
+                   gCfg.autoboot == kTimers[i] ? C_BTN_DEF : C_BTN, TRUE, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(tl[i], tw);
+        }
+        y += bh + pad;
+
+        /* v4.4.2: Text size label and a row of four buttons, right after the auto-boot timer row */
+        DrawText(pad, y, L"Text size", ts, C_TEXT, gLW - 2 * pad, FALSE);
+        y += 16 * ts + pad / 2;
+        {
+            INTN xw = (gLW - 5 * pad) / 4;
+            static CHAR16 *xl[4] = { L"Small", L"Normal", L"Large", L"Extra large" };
+            for (INTN i = 0; i < 4; i++) {
+                INTN x = pad + i * (xw + pad);
+                INTN w = (i == 3) ? (INTN)gLW - (INTN)pad - x : xw;
+                AddBtn(x, y, w, bh, ID_TEXT_BASE + i, xl[i], gCfg.text_size == i ? C_BTN_DEF : C_BTN, TRUE, FALSE);
+                UINTN ls = FitLabelScale(xl[i], w);
+                while (ls > 1 && TextW(xl[i], ls) > (UINTN)(w - 16)) ls--;   /* DrawBtn ellipsizes past w - 16 */
+                gBtn[gNBtn - 1].tscale = ls;
+            }
+            y += bh + pad;
+        }
+
+        /* v4.3.8: bottom row holds Undo changes, Save, Back */
         INTN backH = bh, backY = gLH - backH - pad;
         INTN indH = 16 * ts + pad / 2;
         INTN indY = backY - indH;
-        INTN toolH = bh;
-        INTN toolY = indY - toolH - pad;
+        INTN toolY = indY;   /* resolution nav / notes sit above the unsaved-changes line */
         INTN navH = bh;
 
         /* space left for the resolution list, reserving a nav row first */
@@ -1210,22 +1333,17 @@ static VOID TouchTest(VOID)
             gBtn[gNBtn - 1].tscale = FitLabelScale(L"More resolutions >", nw);
         }
 
-        {
-            INTN cw = (gLW - 4 * pad) / 3;
-            AddBtn(pad, toolY, cw, toolH, ID_SET_CAL, L"Calibrate", C_BTN_ACT, gNPtr > 0, FALSE);
-            AddBtn(2 * pad + cw, toolY, cw, toolH, ID_SET_DEBUG, gCfg.debug ? L"Debug: on" : L"Debug: off", C_BTN, TRUE, FALSE);
-            AddBtn(3 * pad + 2 * cw, toolY, gLW - 4 * pad - 2 * cw, toolH, ID_SET_UNDO, L"Undo changes", C_BTN, TRUE, FALSE);
-            gBtn[gNBtn - 1].tscale = FitLabelScale(L"Undo changes", gLW - 4 * pad - 2 * cw);
-        }
-
         if (dirty)
             DrawText(pad, indY, L"Unsaved changes - tap Save to keep them, Back to discard", ts, C_PRESS, gLW - 2 * pad, FALSE);
         else if (justSaved)
             DrawText(pad, indY, L"Saved.", ts, C_BTN_DEF, gLW - 2 * pad, FALSE);
         {
-            INTN bw2 = (gLW - 3 * pad) / 2;
-            AddBtn(pad, backY, bw2, backH, ID_SET_SAVE, L"Save", dirty ? C_BTN_DEF : C_BTN_ACT, TRUE, FALSE);
-            AddBtn(2 * pad + bw2, backY, gLW - 3 * pad - bw2, backH, ID_SET_BACK, L"Back", C_BTN_RED, TRUE, FALSE);
+            /* v4.3.8: Undo changes, Save, Back */
+            INTN bw3 = (gLW - 4 * pad) / 3;
+            AddBtn(pad, backY, bw3, backH, ID_SET_UNDO, L"Undo changes", C_BTN, TRUE, FALSE);
+            gBtn[gNBtn - 1].tscale = FitLabelScale(L"Undo changes", bw3);
+            AddBtn(2 * pad + bw3, backY, bw3, backH, ID_SET_SAVE, L"Save", dirty ? C_BTN_DEF : C_BTN_ACT, TRUE, FALSE);
+            AddBtn(3 * pad + 2 * bw3, backY, gLW - 4 * pad - 2 * bw3, backH, ID_SET_BACK, L"Back", C_BTN_RED, TRUE, FALSE);
         }
         DrawAllBtns();
         if (gCfg.debug && gDbgX >= 0) Crosshair(gDbgX, gDbgY);  /* overlay, after the buttons */
@@ -1244,6 +1362,8 @@ static VOID TouchTest(VOID)
             Log(L"rotate set to %d, logical %dx%d", gCfg.rotate, gLW, gLH);
         } else if (r == ID_REMEMBER) {
             gCfg.remember_last = !gCfg.remember_last;     /* v4.3.2: never restarts the countdown */
+        } else if (r == ID_ASKBOOT) {
+            gCfg.confirm_boot = !gCfg.confirm_boot;       /* v4.3.4: saved by Save, like the others */
         } else if (r == ID_MODE_NATIVE || (r >= ID_MODE_BASE && r < ID_MODE_BASE + MAX_MODES)) {
             UINT32 m, w, h;
             if (r == ID_MODE_NATIVE) { m = gNativeMode; w = 0; h = 0; }
@@ -1266,13 +1386,19 @@ static VOID TouchTest(VOID)
             } else {
                 saved = gCfg;
                 entryMode = gGop->Mode->Mode;
-                Log(L"settings saved: autoboot=%d remember_last=%d rotate=%d mode=%dx%d",
-                    gCfg.autoboot, gCfg.remember_last, gCfg.rotate, gCfg.mode_w, gCfg.mode_h);
+                Log(L"settings saved: autoboot=%d remember_last=%d rotate=%d mode=%dx%d confirm_boot=%d",
+                    gCfg.autoboot, gCfg.remember_last, gCfg.rotate, gCfg.mode_w, gCfg.mode_h, gCfg.confirm_boot);
                 /* v4.3.2: Save closes Settings and returns to the main screen.
                  * Resolution and rotation changes were already applied when tapped. */
                 gInSettings = FALSE;
+                gScale = TextSizeScale(gBaseScale, gCfg.text_size);   /* v4.4.2: undo the Settings cap */
                 return;
             }
+        } else if (r >= ID_TEXT_BASE && r < ID_TEXT_BASE + 4) {
+            gCfg.text_size = r - ID_TEXT_BASE;    /* v4.4.2: applied at once, saved by Save */
+            SetupLogical();
+            mpage = 0;
+            Log(L"text size set to %d, scale %d (base %d)", gCfg.text_size, gScale, gBaseScale);
         } else if (r == ID_SET_BACK || r == -1) {
             if (dirty) {
                 RestoreSettings(&saved, entryMode);
@@ -1280,6 +1406,7 @@ static VOID TouchTest(VOID)
                     gCfg.rotate, gCfg.mode_w, gCfg.mode_h, gPW, gPH);
             }
             gInSettings = FALSE;
+            gScale = TextSizeScale(gBaseScale, gCfg.text_size);   /* v4.4.2: undo the Settings cap */
             return;
         }
         if (r != ID_SET_SAVE) justSaved = FALSE;
@@ -1644,7 +1771,7 @@ static VOID LoadJsonInfo(VOID)
     else ZeroMem(&gJson, sizeof(gJson));
 }
 
-static BOOLEAN IsDefault(ITEM *it) { return gJson.has_default && AStrICmp(it->value, gJson.cur_default) == 0; }
+/* v4.3.6: IsDefault (Ventoy current default) removed; it was only used for the green highlight and the start page */
 
 /* ======================== apply selection & boot ========================== */
 static EFI_STATUS ChainloadVentoy(VOID)
@@ -1668,77 +1795,6 @@ static EFI_STATUS ChainloadVentoy(VOID)
     Log(L"Ventoy returned: %r", st);
     CHAR16 m[120]; SPrint(m, sizeof(m), L"Ventoy exited with status %r", st);
     ErrorBox(L"Back from Ventoy", m);
-    return st;
-}
-
-#define WIN_LOADER L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi"
-/* Start Windows Boot Manager. Prefer our own volume (the ESP the picker was
- * loaded from, which holds the BCD); otherwise the first other file-system
- * volume that has bootmgfw.efi. Never touches ventoy.json.                 */
-/* v4.3: TRUE if Windows Boot Manager is on our own volume or any other file-system
- * volume (same search order as StartWindows). Checked at startup and after a rescan. */
-static BOOLEAN gWindowsFound = TRUE;
-static BOOLEAN DetectWindows(VOID)
-{
-    EFI_GUID g = SIMPLE_FILE_SYSTEM_PROTOCOL;
-    EFI_HANDLE *hb = NULL; UINTN n = 0; BOOLEAN found = FALSE;
-    if (gSelfDev) {
-        EFI_FILE_HANDLE r = OpenRoot(gSelfDev);
-        if (r) { found = FileExists(r, WIN_LOADER, NULL); r->Close(r); }
-    }
-    if (!found && !EFI_ERROR(BS->LocateHandleBuffer(ByProtocol, &g, NULL, &n, &hb))) {
-        for (UINTN i = 0; i < n && !found; i++) {
-            EFI_FILE_HANDLE r = OpenRoot(hb[i]); if (!r) continue;
-            if (FileExists(r, WIN_LOADER, NULL)) found = TRUE;
-            r->Close(r);
-        }
-    }
-    if (hb) FreePool(hb);
-    Log(L"Windows Boot Manager (%s): %s", WIN_LOADER, found ? L"found" : L"not found - Start Windows hidden");
-    return found;
-}
-
-static EFI_STATUS StartWindows(VOID)
-{
-    KeyLogFlush();   /* v4.3.1 */
-    EFI_GUID g = SIMPLE_FILE_SYSTEM_PROTOCOL;
-    EFI_HANDLE *hb = NULL; UINTN n = 0, target_i = 0; EFI_HANDLE target = NULL;
-    if (gSelfDev) {
-        EFI_FILE_HANDLE r = OpenRoot(gSelfDev);
-        if (r) { if (FileExists(r, WIN_LOADER, NULL)) target = gSelfDev; r->Close(r); }
-    }
-    if (!target && !EFI_ERROR(BS->LocateHandleBuffer(ByProtocol, &g, NULL, &n, &hb))) {
-        for (UINTN i = 0; i < n && !target; i++) {
-            if (hb[i] == gSelfDev) continue;
-            EFI_FILE_HANDLE r = OpenRoot(hb[i]); if (!r) continue;
-            if (FileExists(r, WIN_LOADER, NULL)) { target = hb[i]; target_i = i; }
-            r->Close(r);
-        }
-    }
-    if (hb) FreePool(hb);
-    if (!target) {
-        ErrorBox(L"Windows not found", L"No volume has \\EFI\\Microsoft\\Boot\\bootmgfw.efi. Use Restart instead.");
-        return EFI_NOT_FOUND;
-    }
-    Log(L"Start Windows: %s on %s volume (index %d)", WIN_LOADER, target == gSelfDev ? L"own" : L"other", target_i);
-    EFI_DEVICE_PATH *dp = FileDevicePath(target, WIN_LOADER);
-    EFI_HANDLE ih;
-    EFI_STATUS st = BS->LoadImage(FALSE, gImage, dp, NULL, 0, &ih);
-    if (dp) FreePool(dp);
-    Log(L"LoadImage bootmgfw: %r", st);
-    if (EFI_ERROR(st)) {
-        CHAR16 m[160]; SPrint(m, sizeof(m), L"LoadImage(\\EFI\\Microsoft\\Boot\\bootmgfw.efi) failed: %r%s", st,
-                              st == EFI_SECURITY_VIOLATION ? L" (Secure Boot?)" : L"");
-        ErrorBox(L"Cannot start Windows", m);
-        return st;
-    }
-    Fill(0, 0, gLW, gLH, 0); Present();
-    ST->ConOut->SetAttribute(ST->ConOut, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
-    ST->ConOut->ClearScreen(ST->ConOut);
-    st = BS->StartImage(ih, NULL, NULL);
-    Log(L"bootmgfw returned: %r", st);
-    CHAR16 m[120]; SPrint(m, sizeof(m), L"Windows Boot Manager exited with status %r", st);
-    ErrorBox(L"Back from Windows", m);
     return st;
 }
 
@@ -1805,24 +1861,90 @@ fail:
     return st;
 }
 
+#define ID_DONTASK 3
+
+/* v4.3.4: the "Set as default and boot?" screen, laid out like MessageBox, plus a
+ * "Don't ask again" checkbox row above the two big buttons. Returns 1 for
+ * "Yes, boot it", anything else for Cancel / Esc. *dontask = state of the checkbox. */
+static INTN ConfirmBox(const CHAR16 *title, const CHAR16 **lines, UINTN nlines, BOOLEAN *dontask)
+{
+    BOOLEAN checked = FALSE;
+    for (;;) {
+        UINTN s = gScale, pad = 8 * s;
+        Fill(0, 0, gLW, gLH, C_BG);
+        Fill(0, 0, gLW, 16 * s + 2 * pad, C_HEAD);
+        DrawText(pad, pad, title, s, C_TEXT, gLW - 2 * pad, FALSE);
+        INTN y = 16 * s + 3 * pad;
+        for (UINTN i = 0; i < nlines; i++) {
+            const CHAR16 *l = lines[i];
+            UINTN per = (gLW - 2 * pad) / (8 * (s > 1 ? s - 1 : 1));
+            UINTN ts = s > 1 ? s - 1 : 1;
+            UINTN n = StrLen(l), off = 0;
+            do {
+                CHAR16 seg[256]; UINTN k = n - off; if (k > per) k = per; if (k > 255) k = 255;
+                CopyMem(seg, (VOID *)(l + off), k * sizeof(CHAR16)); seg[k] = 0;
+                DrawText(pad, y, seg, ts, C_TEXT, gLW - 2 * pad, FALSE);
+                y += 16 * ts + pad; off += k;
+            } while (off < n);
+        }
+        gNBtn = 0;
+        INTN bh = gLH / 4; if (bh < 120) bh = 120;
+        INTN by = gLH - bh - pad;
+        INTN bw = (gLW - 3 * pad) / 2;
+        AddBtn(pad, by, bw, bh, 1, L"Yes, boot it", C_BTN_DEF, TRUE, FALSE);
+        AddBtn(2 * pad + bw, by, bw, bh, 2, L"Cancel", C_BTN_RED, TRUE, FALSE);
+
+        /* checkbox row: large enough to tap, never over the text */
+        INTN ch = bh / 2; if (ch < 72) ch = 72; if (ch > 160) ch = 160;
+        INTN cy = by - 2 * (INTN)pad - ch;
+        if (cy < y) { ch = by - 2 * (INTN)pad - y; cy = y; }
+        if (ch >= 32) {
+            AddBtn(pad, cy, gLW - 2 * pad, ch, ID_DONTASK, L"Don't ask again", C_BTN, TRUE, FALSE);
+            gBtn[gNBtn - 1].checkrow = TRUE;
+            gBtn[gNBtn - 1].checked = checked;
+        }
+        if (gFocus >= (INTN)gNBtn) gFocus = 0;
+        DrawAllBtns(); Present();
+        INTN r;
+        while ((r = RunButtons(0)) >= 9000) ;
+        if (r == ID_DONTASK) { checked = !checked; continue; }
+        *dontask = checked;
+        return r;
+    }
+}
+
 static BOOLEAN Confirm(ITEM *it)
 {
+    /* v4.3.4: "Don't ask again" was chosen earlier (or "Ask before booting" turned off) */
+    if (!gCfg.confirm_boot) { Log(L"confirm skipped (confirm_boot=0)"); return TRUE; }
     CHAR16 *v = Utf8ToUtf16Display(it->value, AStrLen(it->value));
     CHAR16 l2[600];
     SPrint(l2, sizeof(l2), L"VTOY_DEFAULT_IMAGE = %s", v);
     const CHAR16 *lines[3] = { it->label, l2,
         L"ventoy.json is backed up first. Ventoy is set to boot it right away, with no countdown and no second menu." };
-    INTN r = MessageBox(L"Set as default and boot?", lines, 3, L"Yes, boot it", C_BTN_DEF, L"Cancel", C_BTN_RED);
+    BOOLEAN dontask = FALSE;
+    INTN r = ConfirmBox(L"Set as default and boot?", lines, 3, &dontask);
     FreePool(v);
+    if (r == 1 && dontask) {
+        /* save only when booting; Cancel never changes the setting */
+        gCfg.confirm_boot = 0;
+        if (EFI_ERROR(SaveConfig())) {
+            gCfg.confirm_boot = 1;
+            ErrorBox(L"Save failed", L"Could not save 'Don't ask again' to vtoy_picker.cfg. Booting anyway; the question will be asked again next time.");
+        } else {
+            Log(L"confirm_boot=0 saved (Don't ask again)");
+        }
+    }
     return r == 1;
 }
 
 
 /* ===================== v4: defaults, auto-boot, boot settings ============== */
-#define DEF_WINDOWS ((CHAR8 *)"@windows")
-enum { ID_STAR_BASE = 10000, ID_STAR_WIN = 11000, ID_CANCEL = 11001, ID_BOOTSET = 11002 };
+/* v4.3.4: the "Start Windows" button is gone. "@windows" was the saved default value
+ * meaning Start Windows; an old cfg that still has it is treated as "no default". */
+#define DEF_WINDOWS_OLD ((CHAR8 *)"@windows")
+enum { ID_STAR_BASE = 10000, ID_CANCEL = 11001, ID_BOOTSET = 11002 };
 #define DEF_NONE    (-1)
-#define DEF_WIN     (-2)
 #define DEF_MISSING (-3)
 
 static UINT64  gCdStart = 0;         /* gTicks when the countdown (re)started       */
@@ -1830,13 +1952,13 @@ static CHAR16  gDefNote[200];        /* e.g. missing default                    
 
 static BOOLEAN SameValue(const CHAR8 *a, const CHAR8 *b) { return AStrICmp(a, b) == 0; }
 
-/* The default entry for auto-boot: DEF_NONE, DEF_WIN, DEF_MISSING, or an item index */
+/* The default entry for auto-boot: DEF_NONE, DEF_MISSING, or an item index */
 static INTN ResolveDefault(const CHAR8 **val_out)
 {
     const CHAR8 *v = gCfg.remember_last ? gCfg.last : gCfg.def;
     if (val_out) *val_out = v;
     if (!v[0]) return DEF_NONE;
-    if (SameValue(v, DEF_WINDOWS)) return gWindowsFound ? DEF_WIN : DEF_MISSING;   /* v4.3 */
+    if (SameValue(v, DEF_WINDOWS_OLD)) return DEF_NONE;   /* v4.3.4: old Start Windows default */
     for (UINTN i = 0; i < gNItems; i++) if (SameValue(gItems[i].value, v)) return (INTN)i;
     return DEF_MISSING;
 }
@@ -1872,19 +1994,12 @@ static VOID BootItem(ITEM *it, BOOLEAN confirm)
     ChainloadVentoy();
 }
 
-static VOID BootWindows(VOID)
-{
-    RememberBooted(DEF_WINDOWS);
-    StartWindows();
-}
-
 static VOID FireAutoBoot(VOID)
 {
     const CHAR8 *v; INTN d = ResolveDefault(&v);
     gCdArmed = FALSE; gCdDone = TRUE;
     Log(L"auto-boot: countdown finished, default '%a' -> %d", v, d);
-    if (d == DEF_WIN) BootWindows();
-    else if (d >= 0) BootItem(&gItems[d], FALSE);
+    if (d >= 0) BootItem(&gItems[d], FALSE);
     UpdateDefNote();
 }
 
@@ -1954,22 +2069,168 @@ static VOID DrawAllBtnsStar(VOID)
     }
 }
 
+
+/* ================= v4.4.0: Firmware setup and UEFI shell =================== */
+/* "Firmware setup": ask the firmware to open its setup screen on the next boot.
+ * Shown only when OsIndicationsSupported has EFI_OS_INDICATIONS_BOOT_TO_FW_UI. */
+static BOOLEAN gFwSetupOk = FALSE;
+
+static VOID DetectFwSetup(VOID)
+{
+    UINT64 ind = 0; UINTN sz = sizeof(ind);
+    EFI_STATUS st = RT->GetVariable(L"OsIndicationsSupported", &gEfiGlobalVariableGuid, NULL, &sz, &ind);
+    gFwSetupOk = !EFI_ERROR(st) && sz >= sizeof(UINT64) && (ind & EFI_OS_INDICATIONS_BOOT_TO_FW_UI);
+    Log(L"OsIndicationsSupported: %r size %d value 0x%lx -> firmware setup button %s", st, sz, ind,
+        gFwSetupOk ? L"shown" : L"hidden");
+}
+
+static VOID FirmwareSetup(VOID)
+{
+    const CHAR16 *lines[2] = {
+        L"The computer will restart and open the firmware (BIOS/UEFI) settings screen.",
+        L"Cancel stays in the picker." };
+    if (MessageBox(L"Restart into firmware setup?", lines, 2, L"Restart", C_BTN_ACT, L"Cancel", C_BTN_RED) != 1) {
+        Log(L"firmware setup cancelled");
+        return;
+    }
+    UINT64 ind = 0; UINTN sz = sizeof(ind);
+    EFI_STATUS st = RT->GetVariable(L"OsIndications", &gEfiGlobalVariableGuid, NULL, &sz, &ind);
+    if (st == EFI_NOT_FOUND) { ind = 0; sz = sizeof(ind); }
+    else if (EFI_ERROR(st) || sz < sizeof(UINT64)) {
+        CHAR16 m[160]; SPrint(m, sizeof(m), L"Could not read OsIndications (%r). Not restarting.", st);
+        ErrorBox(L"Firmware setup failed", m);
+        return;
+    }
+    ind |= EFI_OS_INDICATIONS_BOOT_TO_FW_UI;
+    st = RT->SetVariable(L"OsIndications", &gEfiGlobalVariableGuid,
+                         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+                         sizeof(ind), &ind);
+    Log(L"SetVariable OsIndications = 0x%lx: %r", ind, st);
+    if (EFI_ERROR(st)) {
+        CHAR16 m[160]; SPrint(m, sizeof(m), L"Could not set OsIndications (%r). Not restarting.", st);
+        ErrorBox(L"Firmware setup failed", m);
+        return;
+    }
+    Fill(0, 0, gLW, gLH, 0); Present(); KeyLogFlush();
+    RT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+}
+
+/* "UEFI shell": look for a shell binary on the picker's own device first, then on
+ * every other Simple File System volume, in this order of paths:
+ *   \EFI\tools\Shell.efi, \EFI\tools\shellx64.efi, \shellx64.efi, \EFI\BOOT\shellx64.efi */
+static const CHAR16 *kShellPaths[] = {
+    L"\\EFI\\tools\\Shell.efi", L"\\EFI\\tools\\shellx64.efi", L"\\shellx64.efi", L"\\EFI\\BOOT\\shellx64.efi" };
+static EFI_HANDLE gShellDev = NULL;
+static CHAR16     gShellPath[64];
+
+static BOOLEAN ShellOnVolume(EFI_HANDLE h)
+{
+    EFI_FILE_HANDLE r = OpenRoot(h);
+    if (!r) return FALSE;
+    BOOLEAN found = FALSE;
+    for (UINTN i = 0; i < sizeof(kShellPaths) / sizeof(kShellPaths[0]) && !found; i++) {
+        BOOLEAN dir = FALSE;
+        if (FileExists(r, kShellPaths[i], &dir) && !dir) { StrCpy(gShellPath, kShellPaths[i]); found = TRUE; }
+    }
+    r->Close(r);
+    return found;
+}
+
+static VOID FindShell(VOID)
+{
+    gShellDev = NULL; gShellPath[0] = 0;
+    if (gSelfDev && ShellOnVolume(gSelfDev)) gShellDev = gSelfDev;
+    else {
+        EFI_GUID g = SIMPLE_FILE_SYSTEM_PROTOCOL;
+        EFI_HANDLE *hb = NULL; UINTN n = 0;
+        if (!EFI_ERROR(BS->LocateHandleBuffer(ByProtocol, &g, NULL, &n, &hb))) {
+            for (UINTN i = 0; i < n && !gShellDev; i++)
+                if (hb[i] != gSelfDev && ShellOnVolume(hb[i])) gShellDev = hb[i];
+            FreePool(hb);
+        }
+    }
+    if (gShellDev) Log(L"UEFI shell found: %s (device %x%s)", gShellPath, gShellDev, gShellDev == gSelfDev ? L", own device" : L"");
+    else Log(L"UEFI shell not found - shell button hidden");
+}
+
+static VOID LaunchShell(VOID)
+{
+    if (!gShellDev) return;
+    const CHAR16 *lines[3] = {
+        L"The UEFI shell is a command line.",
+        L"It needs a USB keyboard to type commands.",
+        L"Type exit in the shell to come back to the picker." };
+    if (MessageBox(L"Start the UEFI shell?", lines, 3, L"Start shell", C_BTN_ACT, L"Cancel", C_BTN_RED) != 1) {
+        Log(L"UEFI shell cancelled");
+        return;
+    }
+    EFI_DEVICE_PATH *dp = FileDevicePath(gShellDev, gShellPath);
+    EFI_HANDLE ih;
+    EFI_STATUS st = BS->LoadImage(FALSE, gImage, dp, NULL, 0, &ih);
+    if (dp) FreePool(dp);
+    Log(L"LoadImage shell %s: %r", gShellPath, st);
+    if (EFI_ERROR(st)) {
+        CHAR16 m[160]; SPrint(m, sizeof(m), L"LoadImage(%s) failed: %r%s", gShellPath, st,
+                              st == EFI_SECURITY_VIOLATION ? L" (Secure Boot?)" : L"");
+        ErrorBox(L"Cannot start the UEFI shell", m);
+        FindShell();
+        return;
+    }
+    KeyLogFlush();
+    Fill(0, 0, gLW, gLH, 0); Present();
+    ST->ConOut->SetAttribute(ST->ConOut, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
+    ST->ConOut->ClearScreen(ST->ConOut);
+    ST->ConOut->EnableCursor(ST->ConOut, TRUE);
+    UINT32 mode = gGop->Mode->Mode;
+    st = BS->StartImage(ih, NULL, NULL);
+    Log(L"UEFI shell returned: %r", st);
+    ST->ConOut->EnableCursor(ST->ConOut, FALSE);
+    /* the shell may have changed the graphics mode or resolution */
+    if (gGop->Mode->Mode != mode ||
+        gGop->Mode->Info->HorizontalResolution != gPW || gGop->Mode->Info->VerticalResolution != gPH) {
+        Log(L"restoring GOP mode %d after the shell", mode);
+        gGop->SetMode(gGop, mode);
+        gPW = gGop->Mode->Info->HorizontalResolution; gPH = gGop->Mode->Info->VerticalResolution;
+        AllocBuffers();
+        SetupLogical();
+    }
+    if (EFI_ERROR(st)) {
+        CHAR16 m[120]; SPrint(m, sizeof(m), L"The UEFI shell exited with status %r", st);
+        ErrorBox(L"Back from the UEFI shell", m);
+    }
+}
+
 /* ================================ main list =============================== */
-static BOOLEAN gFirstShow = TRUE;   /* keyboard focus starts on the current default */
+static BOOLEAN gFirstShow = TRUE;   /* keyboard focus starts on the starred entry (v4.3.6) */
 enum { ID_PREV = 9000, ID_NEXT = 9001, ID_ASIS = 9002, ID_SETUP = 9003, ID_ROTATE = 9004,
-       ID_WINDOWS = 9006, ID_RESTART = 9007, ID_POWEROFF = 9008,
-       ID_RESCAN = 9009 };          /* v4.3: "Rescan for Ventoy" */
+       ID_RESTART = 9007, ID_POWEROFF = 9008,
+       ID_RESCAN = 9009,            /* v4.3: "Rescan for Ventoy" */
+       ID_FWSETUP = 9010, ID_SHELL = 9011 };   /* v4.4.0: Firmware setup / UEFI shell */
 static BOOLEAN gNoVentoy = FALSE;
+
+static BOOLEAN gCdCancelBtn = FALSE;   /* v4.3.5 */
+static INTN gCdCancelRect[4];
+
+/* v4.3.5: height of the CANCEL button on the yellow header line while counting */
+static INTN CancelBtnH(VOID)
+{
+    INTN h = 20 * (INTN)gScale + 8; if (h < 48) h = 48;
+    return h;
+}
 
 /* v4: number of list rows on the main screen (must match MainScreen) */
 static INTN MainRows(BOOLEAN counting)
 {
     UINTN s = gScale, pad = 6 * s;
     INTN bh = 16 * s + 48; if (bh < 96) bh = 96;
-    INTN head = 16 * s + 32 + 32 + 5 * pad;
-    INTN wh = gWindowsFound ? bh + 16 : 0;   /* v4.3: no Start Windows row when Windows is absent */
-    INTN listTop = head + pad, listBot = gLH - 2 * (bh + pad) - (wh ? wh + pad : 0) - pad;
-    if (counting) listTop += bh + pad;
+    INTN head = 16 * s + 32 + 4 * pad;   /* v4.3.6: title + yellow line (no "Current default" line) */
+    /* v4.3.5: no separate countdown row; while counting the header grows a little for the CANCEL button */
+    if (counting) {
+        INTN y3 = 2 * (INTN)pad + 16 * (INTN)s, cbh = CancelBtnH();
+        INTN h2 = y3 - 4 + cbh + (INTN)pad;
+        if (h2 > head) head = h2;
+    }
+    INTN listTop = head + pad, listBot = gLH - 2 * (bh + pad) - pad;   /* v4.3.4: no Start Windows row */
     INTN rows = (listBot - listTop) / (bh + pad); if (rows < 1) rows = 1;
     return rows;
 }
@@ -1978,12 +2239,15 @@ static INTN MainScreen(UINTN *page)
 {
     UINTN s = gScale, pad = 6 * s;
     INTN bh = 16 * s + 48; if (bh < 96) bh = 96;
-    INTN head = 16 * s + 32 + 32 + 5 * pad;
-    INTN wh = gWindowsFound ? bh + 16 : 0;              /* Start Windows row (v4.3: omitted without Windows) */
-    INTN listTop = head + pad, listBot = gLH - 2 * (bh + pad) - (wh ? wh + pad : 0) - pad;
+    INTN head = 16 * s + 32 + 4 * pad;   /* v4.3.6: title + yellow line (no "Current default" line) */
     BOOLEAN counting = gCdArmed;
-    INTN cdH = bh;
-    if (counting) listTop += cdH + pad;                 /* countdown bar above the list */
+    INTN y3 = 2 * (INTN)pad + 16 * (INTN)s;       /* top of the yellow (third) header line */
+    INTN cbh = CancelBtnH();
+    if (counting) {                                    /* v4.3.5: taller header line for CANCEL */
+        INTN h2 = y3 - 4 + cbh + (INTN)pad;
+        if (h2 > head) head = h2;
+    }
+    INTN listTop = head + pad, listBot = gLH - 2 * (bh + pad) - pad;   /* v4.3.4: no Start Windows row */
     INTN rows = (listBot - listTop) / (bh + pad); if (rows < 1) rows = 1;
     UINTN pages = gNItems ? (gNItems + rows - 1) / rows : 1;
     if (*page >= pages) *page = pages - 1;
@@ -2007,53 +2271,66 @@ static INTN MainScreen(UINTN *page)
         SPrint(t, sizeof(t), L"page %d/%d", *page + 1, pages);
         if (px < gLW - (INTN)pad) DrawText(px, pad, t, s, C_TEXT, gLW - pad - px, FALSE);
     }
-    if (gJson.has_default) {
-        CHAR16 *v = Utf8ToUtf16Display(gJson.cur_default, AStrLen(gJson.cur_default));
-        SPrint(t, sizeof(t), L"Current default: %s", v); FreePool(v);
-    } else SPrint(t, sizeof(t), L"Current default: (none)");
-    DrawText(pad, pad * 2 + 16 * s, t, 2, 0xCDE3F5, gLW - 2 * pad, FALSE);
+    /* v4.3.6: the "Current default: ..." line (Ventoy VTOY_DEFAULT_IMAGE) is no longer shown */
     {
         /* v4: third status line shows the auto-boot default (or why there is none) */
         CHAR16 d[300]; d[0] = 0;
         if (gNoVentoy) { }   /* v4.3: show the "not found" status line instead of the default */
         else if (gDefNote[0]) SPrint(d, sizeof(d), L"%s", gDefNote);
-        else if (def >= 0 || def == DEF_WIN) {
-            const CHAR16 *nm = def == DEF_WIN ? L"Start Windows" : gItems[def].label;
+        else if (def >= 0) {
+            const CHAR16 *nm = gItems[def].label;
             if (gCfg.autoboot > 0)
                 SPrint(d, sizeof(d), L"Auto-boot default: %s%s", nm, gCfg.remember_last ? L" (last choice)" : L"");
             else
                 SPrint(d, sizeof(d), L"Starred default: %s%s", nm, gCfg.remember_last ? L" (last choice)" : L"");
         }
-        if (d[0]) DrawText(pad, pad * 3 + 16 * s + 32, d, 2, gDefNote[0] ? C_PRESS : 0xFFD966, gLW - 2 * pad, FALSE);
-        else DrawText(pad, pad * 3 + 16 * s + 32, gStatus, 2, C_TEXT_DIM, gLW - 2 * pad, FALSE);
+        if (counting && d[0] && !gDefNote[0] && def >= 0) {
+            /* v4.3.5: the countdown and CANCEL are on the yellow header line (no separate row) */
+            INTN left = gCfg.autoboot - (INTN)((gTicks - gCdStart) * TICK_MS / 1000);
+            if (left < 0) left = 0;
+            INTN cbw = (INTN)TextW(L"CANCEL", s) + 4 * (INTN)pad;
+            if (cbw < (INTN)gLW / 5) cbw = gLW / 5;
+            if (cbw > (INTN)gLW / 3) cbw = gLW / 3;
+            INTN cbx = (INTN)gLW - (INTN)pad - cbw;
+            INTN cby = y3 - 4;
+            INTN ty = cby + (cbh - 32) / 2;
+            /* revised v4.3.5: "Boot in N s" just left of CANCEL, same scale as the CANCEL label (gScale),
+             * vertically centered with the button. Width reserved for the widest value this countdown shows. */
+            UINTN bs = s;
+            CHAR16 wide[32]; SPrint(wide, sizeof(wide), L"Boot in %d s", gCfg.autoboot > 99 ? gCfg.autoboot : 99);
+            INTN slotW = (INTN)TextW(wide, bs);
+            CHAR16 bt[32]; SPrint(bt, sizeof(bt), L"Boot in %d s", left);
+            INTN slotR = cbx - (INTN)pad;                  /* right edge of the reserved slot */
+            INTN slotL = slotR - slotW;
+            INTN bty = cby + (cbh - 16 * (INTN)bs) / 2;
+            INTN btw = (INTN)TextW(bt, bs);
+            DrawText(slotR - btw, bty, bt, bs, 0xFFD966, btw + 2, FALSE);   /* right-aligned beside CANCEL */
+            INTN avail = slotL - (INTN)pad - (INTN)pad;
+            if (avail < 0) avail = 0;
+            DrawText(pad, ty, d, gLineScale, 0xFFD966, avail, FALSE);
+            gCdCancelBtn = TRUE;
+            gCdCancelRect[0] = cbx; gCdCancelRect[1] = cby; gCdCancelRect[2] = cbw; gCdCancelRect[3] = cbh;
+        } else if (d[0]) DrawText(pad, y3, d, gLineScale, gDefNote[0] ? C_PRESS : 0xFFD966, gLW - 2 * pad, FALSE);
+        else DrawText(pad, y3, gStatus, gLineScale, C_TEXT_DIM, gLW - 2 * pad, FALSE);
     }
 
     gNBtn = 0;
     ZeroMem(gStarLabel, sizeof(gStarLabel));
-
-    if (counting) {
-        INTN left = gCfg.autoboot - (INTN)((gTicks - gCdStart) * TICK_MS / 1000);
-        if (left < 0) left = 0;
-        const CHAR16 *nm = def == DEF_WIN ? L"Start Windows" : (def >= 0 ? gItems[def].label : L"?");
-        INTN cw = (gLW - 3 * pad) * 62 / 100;
-        Fill(pad, head + pad, cw, cdH, 0x3A2E0A);
-        Frame(pad, head + pad, cw, cdH, 4, 0xC8961E);
-        SPrint(t, sizeof(t), L"Auto-boot: %s  in %d s", nm, left);
-        DrawText(pad + 16, head + pad + (cdH - 32) / 2, t, 2, 0xFFE08A, cw - 32, TRUE);
-        AddBtn(2 * pad + cw, head + pad, gLW - 3 * pad - cw, cdH, ID_CANCEL, L"CANCEL", C_BTN_RED, TRUE, FALSE);
+    if (gCdCancelBtn) {
+        AddBtn(gCdCancelRect[0], gCdCancelRect[1], gCdCancelRect[2], gCdCancelRect[3], ID_CANCEL, L"CANCEL", C_BTN_RED, TRUE, FALSE);
+        gCdCancelBtn = FALSE;
     }
 
     for (INTN r = 0; r < rows; r++) {
         UINTN idx = *page * rows + r;
         if (idx >= gNItems) break;
         ITEM *it = &gItems[idx];
-        BOOLEAN vd = IsDefault(it);
         BOOLEAN sd = def == (INTN)idx;
         INTN y = listTop + r * (bh + pad);
         AddBtn(pad, y, gLW - 2 * pad - starW - pad, bh, (INTN)idx, it->label,
-               vd ? C_BTN_DEF : C_BTN, TRUE, !it->f6);
+               C_BTN, TRUE, !it->f6);   /* v4.3.6: no green fill for Ventoy current default */
         gBtn[gNBtn - 1].left = TRUE;               /* list entries are left-aligned */
-        if (vd && gFirstShow) gFocus = gNBtn - 1;
+        if (sd && gFirstShow) gFocus = gNBtn - 1;   /* v4.3.6: keyboard focus starts on the starred entry */
         if (sd) Frame(pad - 4, y - 4, gLW - 2 * pad - starW - pad + 8, bh + 8, 4, 0xF2C230);
         AddStar(gLW - pad - starW, y, starW, bh, ID_STAR_BASE + (INTN)idx, sd);
     }
@@ -2061,10 +2338,8 @@ static INTN MainScreen(UINTN *page)
     if (gNItems == 0) {
         DrawText(pad, listTop, gNoVentoy ? L"Ventoy stick not found." : L"No images or F6 entries found.", s, C_TEXT, gLW - 2 * pad, FALSE);
         DrawText(pad, listTop + 16 * s + pad,
-                 gNoVentoy ? (gWindowsFound ? L"Plug in the Ventoy stick and tap \"Rescan for Ventoy\", or use \"Start Windows\", Restart / Power off."
-                                            : L"Plug in the Ventoy stick and tap \"Rescan for Ventoy\", or use Restart / Power off.")
-                           : (gWindowsFound ? L"Use \"Start Windows\" to boot Windows, or Restart / Power off."
-                                            : L"Use Restart / Power off."),
+                 gNoVentoy ? L"Plug in the Ventoy stick and tap \"Rescan for Ventoy\", or use Restart / Power off."
+                           : L"Use Restart / Power off.",
                  s > 1 ? s - 1 : 1, C_TEXT_DIM, gLW - 2 * pad, FALSE);
         if (gNoVentoy) {
             /* v4.3: large touch button in the empty list area */
@@ -2077,13 +2352,6 @@ static INTN MainScreen(UINTN *page)
     }
 
     INTN bw = (gLW - 4 * pad) / 3, y1 = gLH - 2 * (bh + pad), y2 = gLH - bh - pad;
-    if (gWindowsFound) {
-        INTN y = y1 - wh - pad;
-        BOOLEAN sd = def == DEF_WIN;
-        AddBtn(pad, y, gLW - 2 * pad - starW - pad, wh, ID_WINDOWS, L"Start Windows", C_BTN_DEF, TRUE, FALSE);
-        if (sd) Frame(pad - 4, y - 4, gLW - 2 * pad - starW - pad + 8, wh + 8, 4, 0xF2C230);
-        AddStar(gLW - pad - starW, y, starW, wh, ID_STAR_WIN, sd);
-    }
     AddBtn(pad,              y1, bw, bh, ID_PREV,   L"< Prev",        C_BTN_ACT, *page > 0, FALSE);
     AddBtn(2 * pad + bw,     y1, bw, bh, ID_NEXT,   L"Next >",        C_BTN_ACT, *page + 1 < pages, FALSE);
     if (gNoVentoy)
@@ -2091,30 +2359,69 @@ static INTN MainScreen(UINTN *page)
     else
         AddBtn(3 * pad + 2 * bw, y1, bw, bh, ID_ASIS,   L"Ventoy as-is",  C_BTN_ACT, gEfiH != NULL, FALSE);
     /* v4.1: Rotate moved to Settings -> Boot & display */
-    AddBtn(pad,              y2, 2 * bw + pad, bh, ID_SETUP,  L"Settings",      C_BTN, TRUE, FALSE);
     /* v3d: no Exit button - firmware starts the picker directly, so returning would dead-end.
      * Restart / Power off are always offered instead. */
-    if (gNoVentoy)   /* Restart is already in the row above */
-        AddBtn(3 * pad + 2 * bw, y2, bw, bh, ID_POWEROFF, L"Power off", C_BTN_RED, TRUE, FALSE);
-    else {
-        INTN hw = (bw - pad) / 2;
-        AddBtn(3 * pad + 2 * bw,      y2, hw, bh, ID_RESTART,  L"Restart",   C_BTN_ACT, TRUE, FALSE);
-        AddBtn(3 * pad + 2 * bw + hw + pad, y2, bw - hw - pad, bh, ID_POWEROFF, L"Power off", C_BTN_RED, TRUE, FALSE);
+    if (!gFwSetupOk && !gShellDev) {
+        /* neither extra button: bottom row as before v4.4.0 */
+        AddBtn(pad,              y2, 2 * bw + pad, bh, ID_SETUP,  L"Settings",      C_BTN, TRUE, FALSE);
+        if (gNoVentoy)   /* Restart is already in the row above */
+            AddBtn(3 * pad + 2 * bw, y2, bw, bh, ID_POWEROFF, L"Power off", C_BTN_RED, TRUE, FALSE);
+        else {
+            INTN hw = (bw - pad) / 2;
+            AddBtn(3 * pad + 2 * bw,      y2, hw, bh, ID_RESTART,  L"Restart",   C_BTN_ACT, TRUE, FALSE);
+            AddBtn(3 * pad + 2 * bw + hw + pad, y2, bw - hw - pad, bh, ID_POWEROFF, L"Power off", C_BTN_RED, TRUE, FALSE);
+        }
+    } else {
+        /* v4.4.1: bottom row Settings | Firmware setup | UEFI shell | Restart | Power off.
+         * Hidden buttons are left out and the others share the row equally. All labels of the
+         * row use one scale, lowered until the longest label fits its button. */
+        INTN ids[5]; const CHAR16 *labs[5]; UINT32 cols[5]; INTN n = 0;
+        ids[n] = ID_SETUP;   labs[n] = L"Settings";       cols[n++] = C_BTN;
+        if (gFwSetupOk) { ids[n] = ID_FWSETUP; labs[n] = L"Firmware setup"; cols[n++] = C_BTN; }
+        if (gShellDev)  { ids[n] = ID_SHELL;   labs[n] = L"UEFI shell";     cols[n++] = C_BTN; }
+        if (!gNoVentoy) { ids[n] = ID_RESTART; labs[n] = L"Restart";        cols[n++] = C_BTN_ACT; }
+        ids[n] = ID_POWEROFF; labs[n] = L"Power off"; cols[n++] = C_BTN_RED;
+        INTN avail = gLW - (n + 1) * (INTN)pad;
+        INTN wdt = avail / n;
+        INTN ww[5];
+        UINTN sc = gScale;
+        for (;;) {
+            BOOLEAN equal = TRUE;
+            for (INTN i = 0; i < n; i++) if (TextW(labs[i], sc) > (UINTN)(wdt - 12)) equal = FALSE;
+            if (equal) { for (INTN i = 0; i < n; i++) ww[i] = wdt; break; }
+            /* equal buttons too narrow: give each button the width its label needs */
+            INTN need = 0, mn[5];
+            for (INTN i = 0; i < n; i++) { mn[i] = (INTN)TextW(labs[i], sc) + 16; need += mn[i]; }
+            if (need <= avail) {
+                INTN extra = avail - need;
+                for (INTN i = 0; i < n; i++) ww[i] = mn[i] + extra / n;
+                break;
+            }
+            if (sc <= 1) { for (INTN i = 0; i < n; i++) ww[i] = wdt; break; }
+            sc--;
+        }
+        if (sc <= 1)   /* still too narrow: shorten "Firmware setup" to "Firmware" */
+            for (INTN i = 0; i < n; i++)
+                if (ids[i] == ID_FWSETUP && TextW(labs[i], 1) > (UINTN)(ww[i] - 12)) labs[i] = L"Firmware";
+        INTN x = pad;
+        for (INTN i = 0; i < n; i++) {
+            INTN w = (i == n - 1) ? gLW - (INTN)pad - x : ww[i];
+            AddBtn(x, y2, w, bh, ids[i], labs[i], cols[i], TRUE, FALSE);
+            gBtn[gNBtn - 1].tscale = sc;
+            x += w + pad;
+        }
     }
 
     DrawAllBtnsStar();
     /* gold frames again on top of the focus-ring erase done by DrawBtn */
     for (UINTN i = 0; i < gNBtn; i++) {
         BUTTON *b = &gBtn[i];
-        BOOLEAN sd = (b->id >= ID_STAR_BASE && b->id < ID_STAR_BASE + MAX_ITEMS && def == b->id - ID_STAR_BASE) ||
-                     (b->id == ID_STAR_WIN && def == DEF_WIN);
+        BOOLEAN sd = (b->id >= ID_STAR_BASE && b->id < ID_STAR_BASE + MAX_ITEMS && def == b->id - ID_STAR_BASE);
         if (sd) Frame(b->x - 4, b->y - 4, b->w + 8, b->h + 8, 4, 0xF2C230);
     }
     for (UINTN i = 0; i < gNBtn; i++) {
         BUTTON *b = &gBtn[i];
         if (b->id >= 0 && b->id < (INTN)gNItems && def == b->id)
-            Frame(b->x - 4, b->y - 4, b->w + 8, b->h + 8, 4, 0xF2C230);
-        if (b->id == ID_WINDOWS && def == DEF_WIN)
             Frame(b->x - 4, b->y - 4, b->w + 8, b->h + 8, 4, 0xF2C230);
     }
     DebugOverlay();
@@ -2196,9 +2503,9 @@ static BOOLEAN RescanVentoy(VOID)
         gDataH = gEfiH = NULL;
         if (gDataRoot) { gDataRoot->Close(gDataRoot); gDataRoot = NULL; }
         LocateVentoy();
+        FindShell();   /* v4.4.0: a stick plugged in later may carry a shell */
         Log(L"rescan attempt %d: data=%x vtoyefi=%x", attempt + 1, gDataH, gEfiH);
     }
-    gWindowsFound = DetectWindows();   /* v4.3: a rescan connects new devices */
     if (gDataH) {
         InitVentoy();
         gNoAutoBoot = TRUE;          /* the user is present: just show the list */
@@ -2313,7 +2620,8 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
     Present();
 
     LocateVentoy();
-    gWindowsFound = DetectWindows();
+    DetectFwSetup();   /* v4.4.0 */
+    FindShell();       /* v4.4.0 */
     InitVentoy();
     /* v4.3: if Ventoy was not found at startup, never auto-boot in this session
      * (not even to Windows, and not after a later successful rescan). */
@@ -2324,14 +2632,14 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
     }
 
     UINTN page = 0;
-    /* start on the page with the current default */
-    for (UINTN i = 0; i < gNItems; i++) if (IsDefault(&gItems[i])) { page = i; break; }
+    /* v4.3.6: start on the page with the starred default (was Ventoy current default) */
+    { INTN sd0 = ResolveDefault(NULL); if (sd0 >= 0) page = (UINTN)sd0; }
     BOOLEAN first = TRUE;
     for (;;) {
         /* v4: arm the auto-boot countdown when it is enabled and a default exists */
         if (!gCountdownUsed && !gNoAutoBoot && !gCdDone && !gCdArmed && gCfg.autoboot > 0) {
             INTN d = ResolveDefault(NULL);
-            if (d >= 0 || d == DEF_WIN) {
+            if (d >= 0) {
                 gCdArmed = TRUE; gCdStart = gTicks;
                 Log(L"auto-boot countdown started: %d s", gCfg.autoboot);
                 if (d >= 0) { page = d; first = TRUE; }   /* show the default's page */
@@ -2354,7 +2662,6 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
             KeyLogFlush();   /* v4.3.1 */
             continue;
         }
-        if (id == ID_STAR_WIN) { ToggleStar(DEF_WINDOWS); continue; }
         if (id >= ID_STAR_BASE && id < ID_STAR_BASE + MAX_ITEMS) {
             UINTN k = id - ID_STAR_BASE;
             if (k < gNItems) ToggleStar(gItems[k].value);
@@ -2365,13 +2672,14 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
         else if (id == ID_RESCAN) {
             if (gNoVentoy && RescanVentoy()) {
                 page = 0; first = TRUE;
-                for (UINTN i = 0; i < gNItems; i++) if (IsDefault(&gItems[i])) { page = i; break; }
+                INTN sd0 = ResolveDefault(NULL); if (sd0 >= 0) page = (UINTN)sd0;   /* v4.3.6 */
             }
         }
         else if (id == ID_SETUP) TouchTest();
         else if (id == ID_ASIS) { if (gEfiH) { gCdArmed = FALSE; gCdDone = TRUE; ChainloadVentoy(); } }
-        else if (id == ID_WINDOWS) { gCdArmed = FALSE; gCdDone = TRUE; BootWindows(); }
         else if (id == ID_RESTART) { Fill(0, 0, gLW, gLH, 0); Present(); KeyLogFlush(); RT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL); }
+        else if (id == ID_FWSETUP) { if (gFwSetupOk) FirmwareSetup(); }
+        else if (id == ID_SHELL) { LaunchShell(); FindShell(); }
         else if (id == ID_POWEROFF) { Fill(0, 0, gLW, gLH, 0); Present(); KeyLogFlush(); RT->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL); }
         else if (id == -1) { }   /* Esc: ignored in v3d (no Exit; returning to firmware would dead-end) */
         else if (id >= 0 && id < (INTN)gNItems) {

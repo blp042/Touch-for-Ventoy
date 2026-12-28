@@ -61,9 +61,14 @@ jobs:
           mkdir -p "$stage"
           cp vtoy_picker.efi "$stage/"
           cp scripts/install.ps1 scripts/update.ps1 scripts/recon.ps1 "$stage/"
+          # Bundle the prebuilt EDK2 UEFI shell (x64) and its license, for the "UEFI shell" button.
+          echo "e07b43d89eba476ddd9ff0236baccad376534810f9f3659da1212f56425fac39  shell/Shell.efi" | sha256sum -c -
+          mkdir -p "$stage/EFI/tools"
+          cp shell/Shell.efi "$stage/EFI/tools/Shell.efi"
+          cp shell/Shell.efi.LICENSE.txt "$stage/Shell.efi.LICENSE.txt"
           (
             cd "$stage"
-            sha256sum vtoy_picker.efi install.ps1 update.ps1 recon.ps1 > SHA256SUMS.txt
+            sha256sum vtoy_picker.efi install.ps1 update.ps1 recon.ps1 EFI/tools/Shell.efi Shell.efi.LICENSE.txt > SHA256SUMS.txt
           )
           cp "$stage/SHA256SUMS.txt" SHA256SUMS.txt
           zip -r "${stage}.zip" "$stage"

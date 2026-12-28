@@ -10,3 +10,6 @@
 *~
 .DS_Store
 Thumbs.db
+
+# Prebuilt third-party UEFI shell bundled in releases
+!shell/Shell.efi
