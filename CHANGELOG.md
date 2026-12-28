@@ -4,12 +4,13 @@
 
 First production release.
 
-Binary: vtoy_picker.efi, SHA256 3efaf84134fb241903b919ff71e0367f661cfaf336b2c38ae231d6446da49810 (built locally with gcc 14.2; the GitHub Actions build may differ in hash)
+Binary: vtoy_picker.efi, SHA256 3efaf84134fb241903b919ff71e0367f661cfaf336b2c38ae231d6446da49810 (built on Debian 13 with gcc 14.2)
 Previous public release (v4.3.3): 15a4ce27fffc05f9af09291d0780bde7bede7afefbc4264795885e72de31add2
 Bundled UEFI shell: EFI/tools/Shell.efi, SHA256 e07b43d89eba476ddd9ff0236baccad376534810f9f3659da1212f56425fac39
 
 - v1.0.0 is identical in code to the internal build 4.4.2. Only the version shown beside the name on the main screen changed, from v4.4.2 to v1.0.0. The internal 4.x builds from v4.3.4 to v4.4.2 were never released on GitHub; their entries are kept below as history.
 - The release zip now also contains EFI/tools/Shell.efi (the EDK2 UEFI Shell for x64) and its license, Shell.efi.LICENSE.txt, so the UEFI shell button works.
+- The release binary was rebuilt on Debian because the first build used a library with BMI2 instructions that older Atom CPUs cannot run.
 
 Changes since v4.3.3:
 
