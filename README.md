@@ -21,6 +21,10 @@ On those machines the firmware can still report the main touchscreen through
 `EFI_ABSOLUTE_POINTER_PROTOCOL`. The picker uses that to choose what Ventoy
 should boot, then starts Ventoy.
 
+## Support
+
+Touch for Ventoy is shared as-is, as a gift to the community. I'm not able to offer support or take feature requests, but you're welcome to fork it and adapt it. If you'd like to share how it worked on your device or help others, use [Discussions](https://github.com/blp042/Touch-for-Ventoy/discussions).
+
 ## Before you install
 
 Touch for Ventoy changes how your PC starts up, so before installing, have a bootable USB drive ready (for example, a Windows installation or recovery drive) in case something goes wrong. If it does, see [Rollback](#rollback).
