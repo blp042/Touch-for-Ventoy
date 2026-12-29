@@ -21,6 +21,16 @@ On those machines the firmware can still report the main touchscreen through
 `EFI_ABSOLUTE_POINTER_PROTOCOL`. The picker uses that to choose what Ventoy
 should boot, then starts Ventoy.
 
+## Support
+
+Touch for Ventoy is shared as-is, as a gift to the community. I'm not able to offer support or take feature requests, but you're welcome to fork it and adapt it. If you'd like to share how it worked on your device or help others, use [Discussions](https://github.com/blp042/Touch-for-Ventoy/discussions).
+
+## Before you install
+
+Touch for Ventoy changes how your PC starts up, so before installing, have a bootable USB drive ready (for example, a Windows installation or recovery drive) in case something goes wrong. If it does, see [Rollback](#rollback).
+
+Install Ventoy first and make sure it boots normally. Then install Touch for Ventoy and you'll have a touch-enabled boot menu for Ventoy.
+
 ## Screenshots
 
 <img src="docs/images/yogabook_tap.jpg" alt="Touch for Ventoy v1.0.0 running on a Lenovo Yoga Book, with a finger tapping the Windows entry." width="600">
@@ -316,6 +326,16 @@ If `-ReplaceBootmgr` was used, restore Windows Boot Manager:
 bcdedit /set "{bootmgr}" path \EFI\Microsoft\Boot\bootmgfw.efi
 bcdedit /set "{bootmgr}" description "Windows Boot Manager"
 ```
+
+#### From a Windows recovery drive
+
+Boot the Windows installation or recovery drive and choose Troubleshoot, then Advanced options, then Command Prompt. This is Command Prompt, not PowerShell, so `$env:ProgramData` does not work there. Windows is often not on `C:` in that environment, so run `dir C:\` and `dir D:\` to find the drive that has Windows and ProgramData.
+
+For example, import the backup with `bcdedit /import "D:\ProgramData\TouchForVentoy\backup-<timestamp>\BCD.backup"`, using the drive letter you found. The other `bcdedit` commands above also work in that Command Prompt.
+
+If the backup cannot be found, `bcdboot D:\Windows`, using the Windows drive letter, rebuilds the Windows boot files and restores Windows Boot Manager.
+
+With the default install, Windows Boot Manager stays the default and the picker is only an extra firmware entry, so this recovery path is mainly needed after `-ReplaceBootmgr`.
 
 Keep the BCD backup until you are sure the machine boots. After Windows boots
 normally you can remove `\EFI\tools\vtoy_picker.efi` if you no longer want the
