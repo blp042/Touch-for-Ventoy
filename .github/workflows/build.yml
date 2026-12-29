@@ -31,6 +31,9 @@ jobs:
       - name: Build
         run: make CC=gcc
 
+      - name: JSON editor tests
+        run: make json-test
+
       - name: Confirm EFI binary
         run: |
           test -f vtoy_picker.efi

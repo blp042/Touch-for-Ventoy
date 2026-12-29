@@ -1,5 +1,11 @@
 # Changelog
 
+## Touch for Ventoy v1.0.1 - 2026-12-28
+
+- The main-screen button **Ventoy as-is** is now labeled **Ventoy**.
+- Tapping **Ventoy** removes `VTOY_DEFAULT_IMAGE` and `VTOY_MENU_TIMEOUT` from the `control` and `control_uefi` sections of `ventoy.json`, then starts Ventoy. Ventoy opens its normal menu and waits, with no preselected image and no auto-boot. The previous file is backed up to `ventoy.json.pickerbak` first. A missing file, or a file with neither key, is left unchanged. If the write fails, the picker shows an error and still starts Ventoy.
+- Picking an image afterwards still writes both keys again, as before.
+
 ## Touch for Ventoy v1.0.0 - 2026-12-27
 
 First production release.

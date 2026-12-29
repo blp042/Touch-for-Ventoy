@@ -26,7 +26,7 @@
 /* v4.3.1: version shown on the main screen. Defined here unless the Makefile
  * (VERSION=...) or a CI build passes -DPICKER_VERSION=L"..." on the command line. */
 #ifndef PICKER_VERSION
-#define PICKER_VERSION L"1.0.0"
+#define PICKER_VERSION L"1.0.1"
 #endif
 
 /* ======================= compile-time configuration ======================= */
@@ -1798,6 +1798,77 @@ static EFI_STATUS ChainloadVentoy(VOID)
     return st;
 }
 
+/* Remove the default image and menu timeout so Ventoy opens its menu and waits.
+ * Same write path as ApplyDefault. Missing file or neither key: change nothing.
+ * A failed write shows an error; the caller still chainloads Ventoy. */
+static EFI_STATUS ClearVentoyAutoBoot(VOID)
+{
+    CHAR16 err[200]; err[0] = 0;
+    CHAR8 *orig = NULL, *out = NULL; UINTN olen = 0, outlen = 0, cap = 0;
+    EFI_STATUS st;
+    BOOLEAN raw = FALSE, changed = FALSE;
+    EFI_FILE_HANDLE f;
+
+    if (!gJsonPresent) {
+        Log(L"Ventoy: ventoy.json not present, leaving it unchanged");
+        return EFI_SUCCESS;
+    }
+
+    st = gDataRoot->Open(gDataRoot, &f, L"\\ventoy\\ventoy.json", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    if (!EFI_ERROR(st)) {
+        f->Close(f);
+        st = ReadWholeFile(gDataRoot, L"\\ventoy\\ventoy.json", &orig, &olen);
+    } else if (ExfatIsExfat(gDataH)) {
+        raw = TRUE;
+        st = ExfatReadFile(gDataH, L"ventoy", L"ventoy.json", &orig, &olen, &cap, err, sizeof(err));
+    } else {
+        SPrint(err, sizeof(err), L"ventoy.json is read-only (%r) and the partition is not exFAT.", st);
+    }
+    Log(L"Ventoy clear: raw=%d read=%r len=%d cap=%d", raw, st, olen, cap);
+    if (EFI_ERROR(st)) { if (!err[0]) SPrint(err, sizeof(err), L"Cannot read ventoy.json: %r", st); goto fail; }
+
+    st = JsonClearAutoBoot(orig, olen, &out, &outlen, &changed, err, sizeof(err));
+    if (EFI_ERROR(st)) goto fail;
+    if (!changed) {
+        Log(L"Ventoy: ventoy.json has no VTOY_DEFAULT_IMAGE or VTOY_MENU_TIMEOUT, unchanged");
+        FreePool(orig);
+        return EFI_SUCCESS;
+    }
+
+    {
+        CHAR16 bp[300]; EFI_STATUS bst = EFI_UNSUPPORTED;
+        if (!raw && olen) bst = WriteWholeFile(gDataRoot, L"\\ventoy\\ventoy.json.pickerbak", orig, olen);
+        if (EFI_ERROR(bst) && olen) {
+            EFI_FILE_HANDLE r = SelfRoot();
+            CfgPath(bp, sizeof(bp), L"ventoy.json.pickerbak");
+            if (r) { bst = WriteWholeFile(r, bp, orig, olen); r->Close(r); }
+        }
+        Log(L"backup: %r", bst);
+        if (EFI_ERROR(bst) && olen) {
+            SPrint(err, sizeof(err), L"Could not write a backup of ventoy.json (%r); nothing changed.", bst);
+            st = bst; goto fail;
+        }
+    }
+
+    if (!raw) {
+        st = WriteWholeFile(gDataRoot, L"\\ventoy\\ventoy.json", out, outlen);
+        if (EFI_ERROR(st)) { SPrint(err, sizeof(err), L"Writing ventoy.json failed: %r", st); goto fail; }
+    } else {
+        if (EFI_ERROR(JsonFitToSize(&out, &outlen, olen)))
+            Log(L"cannot keep size (%d -> %d), will update exFAT length", olen, outlen);
+        st = ExfatRewriteFile(gDataH, L"ventoy", L"ventoy.json", out, outlen, err, sizeof(err));
+        if (EFI_ERROR(st)) goto fail;
+    }
+    Log(L"Ventoy: removed VTOY_DEFAULT_IMAGE and VTOY_MENU_TIMEOUT (%d bytes)", outlen);
+    FreePool(orig); FreePool(out);
+    return EFI_SUCCESS;
+fail:
+    if (orig) FreePool(orig);
+    if (out) FreePool(out);
+    ErrorBox(L"Could not clear Ventoy default", err);
+    return st;
+}
+
 static EFI_STATUS ApplyDefault(ITEM *it)
 {
     CHAR16 err[200]; err[0] = 0;
@@ -2357,7 +2428,7 @@ static INTN MainScreen(UINTN *page)
     if (gNoVentoy)
         AddBtn(3 * pad + 2 * bw, y1, bw, bh, ID_RESTART, L"Restart",    C_BTN_ACT, TRUE, FALSE);
     else
-        AddBtn(3 * pad + 2 * bw, y1, bw, bh, ID_ASIS,   L"Ventoy as-is",  C_BTN_ACT, gEfiH != NULL, FALSE);
+        AddBtn(3 * pad + 2 * bw, y1, bw, bh, ID_ASIS,   L"Ventoy",  C_BTN_ACT, gEfiH != NULL, FALSE);
     /* v4.1: Rotate moved to Settings -> Boot & display */
     /* v3d: no Exit button - firmware starts the picker directly, so returning would dead-end.
      * Restart / Power off are always offered instead. */
@@ -2676,7 +2747,13 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
             }
         }
         else if (id == ID_SETUP) TouchTest();
-        else if (id == ID_ASIS) { if (gEfiH) { gCdArmed = FALSE; gCdDone = TRUE; ChainloadVentoy(); } }
+        else if (id == ID_ASIS) {
+            if (gEfiH) {
+                gCdArmed = FALSE; gCdDone = TRUE;
+                ClearVentoyAutoBoot();   /* error box on failure; still open Ventoy */
+                ChainloadVentoy();
+            }
+        }
         else if (id == ID_RESTART) { Fill(0, 0, gLW, gLH, 0); Present(); KeyLogFlush(); RT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL); }
         else if (id == ID_FWSETUP) { if (gFwSetupOk) FirmwareSetup(); }
         else if (id == ID_SHELL) { LaunchShell(); FindShell(); }

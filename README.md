@@ -75,7 +75,7 @@ because the binary is unsigned.
 - Only the images and F6 entries found on the Ventoy stick are listed (the
   **Start Windows** button was removed in v1.0.0)
 - **Rescan for Ventoy** when the stick was not found at startup
-- Version label beside the title, currently `v1.0.0`
+- Version label beside the title, currently `v1.0.1`
 - One **Settings** screen for auto-boot, remember-last, rotation, text size,
   resolution, verify boot, calibration, and debug
 - Auto-boot timer: Off / 3 / 5 / 10 / 20 / 30 seconds. The hint says
@@ -132,7 +132,8 @@ The picker works with Ventoy. After you confirm an image or an F6 entry
    and left untouched.
 5. It chain-loads Ventoy from `\EFI\BOOT\BOOTX64.EFI` on the `VTOYEFI` partition.
 
-**Ventoy as-is** starts Ventoy without changing `ventoy.json`.
+**Ventoy** removes `VTOY_DEFAULT_IMAGE` and `VTOY_MENU_TIMEOUT` from `ventoy.json`, then starts Ventoy. Ventoy opens its normal menu and waits, with no preselected image and no auto-boot. The previous `ventoy.json` is backed up to `ventoy.json.pickerbak` first. If `ventoy.json` is missing, or it has neither key, the file is left unchanged. If the write fails, the picker shows an error and still starts Ventoy.
+
 Since v1.0.0 there is no **Start Windows** button. The main screen lists only
 the images and F6 entries found on the Ventoy stick.
 
@@ -196,7 +197,7 @@ make CC=gcc
 ```
 
 That produces `vtoy_picker.efi` in the repository root. The default version
-string is `1.0.0`; override it with `make CC=gcc VERSION=1.0.0`. A leading
+string is `1.0.1`; override it with `make CC=gcc VERSION=1.0.1`. A leading
 `v` is dropped when the version is shown. GNU make defaults `CC`
 to `cc`; use `CC=gcc` when `cc` is Clang, because the Makefile uses GCC EFI
 flags. Optional compile-time defaults:

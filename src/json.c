@@ -353,6 +353,173 @@ EFI_STATUS JsonSetDefault(const CHAR8 *buf, UINTN len, const CHAR8 *value,
     return EFI_SUCCESS;
 }
 
+static BOOLEAN KeyIsClear(const CHAR8 *b, UINTN ks, UINTN ke)
+{
+    return KeyIs(b, ks, ke, "VTOY_DEFAULT_IMAGE") || KeyIs(b, ks, ke, "VTOY_MENU_TIMEOUT");
+}
+
+static VOID AppendBytes(CHAR8 **buf, UINTN *len, UINTN *cap, const CHAR8 *src, UINTN n)
+{
+    if (*len + n + 1 > *cap) {
+        UINTN ncap = (*cap ? *cap * 2 : 64);
+        while (ncap < *len + n + 1) ncap *= 2;
+        CHAR8 *nb = AllocatePool(ncap);
+        if (*buf) { CopyMem(nb, *buf, *len); FreePool(*buf); }
+        *buf = nb;
+        *cap = ncap;
+    }
+    CopyMem(*buf + *len, (VOID *)src, n);
+    *len += n;
+    (*buf)[*len] = 0;
+}
+
+/* Copy one object, dropping VTOY_DEFAULT_IMAGE and VTOY_MENU_TIMEOUT.
+ * Returns FALSE if the object cannot be walked. *kept is FALSE when every key was removed. */
+static BOOLEAN CopyObjectWithoutClearKeys(const CHAR8 *b, UINTN n, UINTN start, UINTN *end,
+                                          CHAR8 **dst, UINTN *dlen, UINTN *dcap, BOOLEAN *kept)
+{
+    UINTN i = start;
+    if (i >= n || b[i] != '{') return FALSE;
+    UINTN keys = 0, kept_keys = 0;
+    CHAR8 *obj = NULL; UINTN olen = 0, ocap = 0;
+    AppendBytes(&obj, &olen, &ocap, (CHAR8 *)"{", 1);
+    i = SkipWs(b, n, i + 1);
+    while (i < n && b[i] != '}') {
+        UINTN ks = i;
+        if (!SkipString(b, n, &i)) { FreePool(obj); return FALSE; }
+        UINTN ke = i;
+        i = SkipWs(b, n, i);
+        if (i >= n || b[i] != ':') { FreePool(obj); return FALSE; }
+        UINTN v1 = SkipWs(b, n, i + 1);
+        if (!SkipValue(b, n, &v1, 0)) { FreePool(obj); return FALSE; }
+        keys++;
+        if (!KeyIsClear(b, ks, ke)) {
+            if (kept_keys) AppendBytes(&obj, &olen, &ocap, (CHAR8 *)", ", 2);
+            AppendBytes(&obj, &olen, &ocap, b + ks, v1 - ks);
+            kept_keys++;
+        }
+        i = SkipWs(b, n, v1);
+        if (i < n && b[i] == ',') i = SkipWs(b, n, i + 1);
+    }
+    if (i >= n || b[i] != '}') { FreePool(obj); return FALSE; }
+    *end = i + 1;
+    *kept = kept_keys > 0 || keys == 0;
+    if (*kept) {
+        AppendBytes(&obj, &olen, &ocap, (CHAR8 *)"}", 1);
+        AppendBytes(dst, dlen, dcap, obj, olen);
+    }
+    FreePool(obj);
+    return TRUE;
+}
+
+/* Rebuild one control array without the auto-boot keys. The '[' and ']' stay. */
+static BOOLEAN RebuildControlArray(const CHAR8 *b, UINTN n, UINTN arr_open,
+                                   CHAR8 **dst, UINTN *dlen, UINTN *dcap, UINTN *arr_close)
+{
+    UINTN i = SkipWs(b, n, arr_open + 1);
+    UINTN kept = 0;
+    AppendBytes(dst, dlen, dcap, (CHAR8 *)"[", 1);
+    while (i < n && b[i] != ']') {
+        UINTN elem_end = i;
+        BOOLEAN keep = TRUE;
+        CHAR8 *piece = NULL; UINTN plen = 0, pcap = 0;
+        if (b[i] == '{') {
+            if (!CopyObjectWithoutClearKeys(b, n, i, &elem_end, &piece, &plen, &pcap, &keep)) {
+                if (piece) FreePool(piece);
+                return FALSE;
+            }
+        } else {
+            if (!SkipValue(b, n, &elem_end, 0)) return FALSE;
+            AppendBytes(&piece, &plen, &pcap, b + i, elem_end - i);
+        }
+        if (keep) {
+            if (kept) AppendBytes(dst, dlen, dcap, (CHAR8 *)", ", 2);
+            if (kept == 0) AppendBytes(dst, dlen, dcap, (CHAR8 *)"\n        ", 9);
+            else AppendBytes(dst, dlen, dcap, (CHAR8 *)"\n        ", 9);
+            AppendBytes(dst, dlen, dcap, piece, plen);
+            kept++;
+        }
+        if (piece) FreePool(piece);
+        i = SkipWs(b, n, elem_end);
+        if (i < n && b[i] == ',') i = SkipWs(b, n, i + 1);
+    }
+    if (i >= n || b[i] != ']') return FALSE;
+    if (kept) AppendBytes(dst, dlen, dcap, (CHAR8 *)"\n    ", 5);
+    AppendBytes(dst, dlen, dcap, (CHAR8 *)"]", 1);
+    *arr_close = i;
+    return TRUE;
+}
+
+static BOOLEAN SectionStillHasClearKeys(const CHAR8 *b, UINTN n)
+{
+    SCAN sc;
+    Scan(b, n, &sc);
+    if (!sc.ok) return TRUE;
+    for (int k = 0; k < 2; k++) {
+        if (sc.sec[k].found && (sc.sec[k].has_def || sc.sec[k].has_timeout)) return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * Remove VTOY_DEFAULT_IMAGE and VTOY_MENU_TIMEOUT from "control" and
+ * "control_uefi". Ventoy on x64 UEFI reads control_uefi when that section
+ * exists, otherwise control. JsonSetDefault writes the timeout into both, so
+ * both are cleared. Other keys stay. An array that becomes empty stays [].
+ * *changed is FALSE when there is nothing to remove.
+ */
+EFI_STATUS JsonClearAutoBoot(const CHAR8 *buf, UINTN len, CHAR8 **out, UINTN *outlen,
+                             BOOLEAN *changed, CHAR16 *err, UINTN errsz)
+{
+    SCAN sc;
+    *out = NULL;
+    *outlen = 0;
+    *changed = FALSE;
+    Scan(buf, len, &sc);
+    if (sc.empty) return EFI_SUCCESS;
+    if (!sc.ok) {
+        SPrint(err, errsz, L"ventoy.json is not valid JSON - not touching it.");
+        return EFI_INVALID_PARAMETER;
+    }
+    if (!sc.sec[0].has_def && !sc.sec[0].has_timeout &&
+        !sc.sec[1].has_def && !sc.sec[1].has_timeout)
+        return EFI_SUCCESS;
+
+    /* Rebuild from the later array first so the earlier offsets stay valid. */
+    CHAR8 *cur = AllocatePool(len + 1);
+    CopyMem(cur, (VOID *)buf, len);
+    cur[len] = 0;
+    UINTN curl = len;
+    for (int k = 1; k >= 0; k--) {
+        SCAN now;
+        Scan(cur, curl, &now);
+        if (!now.ok || !now.sec[k].found) continue;
+        if (!now.sec[k].has_def && !now.sec[k].has_timeout) continue;
+        CHAR8 *arr = NULL; UINTN alen = 0, acap = 0, close = 0;
+        if (!RebuildControlArray(cur, curl, now.sec[k].arr_open, &arr, &alen, &acap, &close)) {
+            if (arr) FreePool(arr);
+            FreePool(cur);
+            SPrint(err, errsz, L"ventoy.json control section could not be edited.");
+            return EFI_INVALID_PARAMETER;
+        }
+        CHAR8 *nw; UINTN nl;
+        nw = Splice(cur, curl, now.sec[k].arr_open, close - now.sec[k].arr_open + 1, arr, &nl);
+        FreePool(arr);
+        FreePool(cur);
+        cur = nw;
+        curl = nl;
+    }
+    if (SectionStillHasClearKeys(cur, curl)) {
+        SPrint(err, errsz, L"Internal error: edited ventoy.json failed self-check.");
+        FreePool(cur);
+        return EFI_ABORTED;
+    }
+    *out = cur;
+    *outlen = curl;
+    *changed = TRUE;
+    return EFI_SUCCESS;
+}
+
 /*
  * Make the edited JSON exactly 'target' bytes long, using only JSON
  * whitespace placed right before the final '}' (always legal JSON, and
