@@ -21,6 +21,30 @@ On those machines the firmware can still report the main touchscreen through
 `EFI_ABSOLUTE_POINTER_PROTOCOL`. The picker uses that to choose what Ventoy
 should boot, then starts Ventoy.
 
+## Screenshots
+
+<img src="docs/images/yogabook_tap.jpg" alt="Touch for Ventoy v1.0.0 running on a Lenovo Yoga Book, with a finger tapping the Windows entry." width="600">
+
+*Touch for Ventoy running on a Lenovo Yoga Book. The highlighted row was added for illustration, because the real highlight only shows while the finger is down.*
+
+<img src="docs/images/yogabook_settings.jpg" alt="The Settings screen of Touch for Ventoy on a Lenovo Yoga Book." width="600">
+
+*The Settings screen on the same Yoga Book.*
+
+*Screenshots captured in a virtual machine at 1920x1200:*
+
+[![Main screen of Touch for Ventoy v1.0.0 at 1920x1200, listing Ventoy images and F6 entries, with the starred default, the "Boot in 28 s" countdown and CANCEL, and the bottom row Settings, Firmware setup, UEFI shell, Restart, Power off](docs/images/main_1280.png)](docs/images/main.png)
+
+*Main screen: the list of Ventoy images and F6 entries, the starred default with the auto-boot countdown, and the bottom row.*
+
+[![Settings screen of Touch for Ventoy v1.0.0 at 1920x1200, with Remember last boot option, Rotate screen, Verify boot, Calibrate, Debug, the auto-boot countdown, Text size, the resolution list, Undo changes, Save and Back](docs/images/settings_1280.png)](docs/images/settings.png)
+
+*Settings: remember last boot option, rotation, Verify boot, auto-boot countdown, text size and resolution.*
+
+[!["Set as default and boot?" confirmation screen of Touch for Ventoy v1.0.0 at 1920x1200, with the "Don't ask again" checkbox and the "Yes, boot it" and Cancel buttons](docs/images/confirm_1280.png)](docs/images/confirm.png)
+
+*Confirmation screen shown before booting a picked entry, with the "Don't ask again" checkbox.*
+
 ## Quick start (no compiling)
 
 1. Open the [latest release](https://github.com/blp042/Touch-for-Ventoy/releases/latest)
